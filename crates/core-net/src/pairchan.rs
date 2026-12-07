@@ -37,7 +37,7 @@ use crate::frame;
 use crate::node::{Accepted, CLOSE_OK, Node};
 
 /// Application protocol identifier for pairing.
-pub const PAIR_ALPN: &[u8] = b"clipmesh/pair/1";
+pub const PAIR_ALPN: &[u8] = b"omnihand/pair/1";
 
 /// Max time for one whole pairing exchange.
 pub const PAIR_TIMEOUT: Duration = Duration::from_secs(30);

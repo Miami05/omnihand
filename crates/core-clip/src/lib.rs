@@ -1,4 +1,4 @@
-//! core-clip — clipboard model for clipmesh: the `Clipboard` abstraction, a loop
+//! core-clip — clipboard model for omnihand: the `Clipboard` abstraction, a loop
 //! guard that stops clips bouncing between devices, and the sync loop.
 
 use std::sync::{Arc, Mutex};

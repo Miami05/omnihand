@@ -1,4 +1,4 @@
-# clipmesh — Design
+# omnihand — Design
 
 *Working name; can be renamed before going public.*
 **Owner:** Miami05 (solo) · **Date:** 2026-12-01 · **Status:** approved; Phase 2 built, v0.1.0 alpha ready (2026-12-04)
@@ -35,7 +35,7 @@ then other people use it.
 
 **Anti-goals — failure even if it "works"**
 - Clipboard content readable by any server, including ours.
-- Passwords from password managers leaving the device without the owner's explicit opt-in (2e: `--with-passwords` on BOTH devices; received passwords are excluded from clipboard history and cleared after 30 s; they never enter clipmesh history in Phase 7).
+- Passwords from password managers leaving the device without the owner's explicit opt-in (2e: `--with-passwords` on BOTH devices; received passwords are excluded from clipboard history and cleared after 30 s; they never enter omnihand history in Phase 7).
 - Tricks that get the app banned from App Store / Play Store
   (background-audio hacks, AccessibilityService clipboard spying).
 - Built on employer time/equipment in a way that clouds ownership.
@@ -106,7 +106,7 @@ Phases 0–3 ≈ 5–6 months at ~10 h/week (rough estimate).
 ## 7. Repo layout (Phase 0)
 
 ```
-clipmesh/
+omnihand/
   Cargo.toml            # workspace
   crates/core-net, core-crypto, core-clip, clipd (CLI/daemon)
   apps/desktop (Tauri, Ph.2)  apps/ios (Ph.3)  apps/android (Ph.5)
@@ -120,7 +120,7 @@ clipmesh/
 the target pair; open source on GitHub `Miami05`; solo; work on both the
 Windows laptop and the Mac.
 
-**Calls made by Claude (correctable):** working name `clipmesh`; repo private
+**Calls made by Claude (correctable):** working name `omnihand`; repo private
 until Phase 2 works, then public; MIT/Apache-2.0; Mac before iPhone (desktop
 pair proves the core first); GNU toolchain locally, MSVC in CI; iroh for
 transport; Tauri for desktop UI.

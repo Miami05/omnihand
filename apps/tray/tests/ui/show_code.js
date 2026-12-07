@@ -1,7 +1,7 @@
 // Runs the real ui/app.js in node with a tiny stand-in DOM and Tauri API,
 // and checks the "Show a code" flow (Sol, review of 1b1eaf8): replies that
 // arrive out of order, or after a Cancel, never show an obsolete code.
-// Run by `cargo test -p clipmesh-tray` (tests/ui.rs); also `node show_code.js`.
+// Run by `cargo test -p omnihand-tray` (tests/ui.rs); also `node show_code.js`.
 "use strict";
 
 const fs = require("fs");

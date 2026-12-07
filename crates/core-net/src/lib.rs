@@ -1,4 +1,4 @@
-//! core-net — clipmesh networking: framing and peer-to-peer connections over iroh.
+//! core-net — omnihand networking: framing and peer-to-peer connections over iroh.
 
 pub mod clipchan;
 pub mod frame;

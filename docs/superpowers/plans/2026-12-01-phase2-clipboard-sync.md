@@ -12,7 +12,7 @@
 
 **Tech Stack:** iroh 1.5, tokio, arboard (clipboard), objc2-app-kit (macOS types), windows-sys (Windows formats), spake2 + blake3 (pairing), directories (config dir), Tauri 2 (2d).
 
-**Spec:** `docs/superpowers/specs/2026-12-01-clipmesh-design.md` §5, §6 Phase 2
+**Spec:** `docs/superpowers/specs/2026-12-01-omnihand-design.md` §5, §6 Phase 2
 
 ## Global Constraints
 - Text clips only in Phase 2 (images = later). Max clip = `MAX_FRAME` (1 MiB); bigger clips are skipped with a log line, never truncated.
@@ -41,7 +41,7 @@
 - [ ] Implement with `blake3` hashes; commit.
 
 ### Task 2: two-way clip channel (`crates/core-net/src/clipchan.rs`)
-**Produces:** `pub const CLIP_ALPN: &[u8] = b"clipmesh/clip/0"`; endpoint accepts both ALPNs; `ClipChannel` over one **bi** stream with `send(&mut self, &str)` / `recv(&mut self) -> Result<Option<String>>` using `frame`; `Node::connect_clip(addr) -> ClipChannel`, `Pending::clip_channel() -> ClipChannel`.
+**Produces:** `pub const CLIP_ALPN: &[u8] = b"omnihand/clip/0"`; endpoint accepts both ALPNs; `ClipChannel` over one **bi** stream with `send(&mut self, &str)` / `recv(&mut self) -> Result<Option<String>>` using `frame`; `Node::connect_clip(addr) -> ClipChannel`, `Pending::clip_channel() -> ClipChannel`.
 - [ ] Test `crates/core-net/tests/clip_channel.rs::both_directions`: A sends "a1", B sends "b1", each receives the other's, both close cleanly.
 - [ ] Implement; commit.
 
@@ -96,14 +96,14 @@ Linux (`x-kde-passwordManagerHint`) comes with Phase 8.
 
 **Decision (owner):** passwords stay blocked by default, but the user can switch on **"Also sync passwords"**. Only between paired devices (needs 2c).
 
-- **Protocol:** clips get a small envelope instead of bare text: `{ text, sensitive: bool }` (new ALPN version `clipmesh/clip/1`, old peers refused with a clear message).
+- **Protocol:** clips get a small envelope instead of bare text: `{ text, sensitive: bool }` (new ALPN version `omnihand/clip/1`, old peers refused with a clear message).
 - **Sender:** with the setting off → sensitive clips skipped as today. On → sent with `sensitive: true`.
 - **Receiver:** a clip with `sensitive: true` is written **with the markers again** (macOS `org.nspasteboard.ConcealedType`; Windows `ExcludeClipboardContentFromMonitorProcessing` + `CanIncludeInClipboardHistory=0` + `CanUploadToCloudClipboard=0`) so Win+V history and clipboard managers do not keep it, and it is **cleared after 30 s** if the clipboard still holds it.
 - **Setting:** `clipd sync --with-passwords` until the tray app (2d) has a checkbox; stored per device in the config file.
 - [ ] Tests: sensitive clip not sent when off; sent and flagged when on; receiver clears after the timeout (fake clipboard with a short timeout); marker-writing verified live with `clipd check-clipboard` on the receiver.
 
 **Built 2026-12-01** (branch `phase2e-password-sync`):
-- Wire: every clip frame starts with a kind character (`t` text, `p` password) instead of a JSON envelope (no serde needed); ALPN `clipmesh/clip/1`, hello `clipmesh-clip-hello/1`. `ClipRx::recv` returns `Clip { text, sensitive }`; `ClipTx::send_clip(text, sensitive)`.
+- Wire: every clip frame starts with a kind character (`t` text, `p` password) instead of a JSON envelope (no serde needed); ALPN `omnihand/clip/1`, hello `omnihand-clip-hello/1`. `ClipRx::recv` returns `Clip { text, sensitive }`; `ClipTx::send_clip(text, sensitive)`.
 - **Both devices must opt in** (my call, safer than sender-only): the sender sends passwords only with `--with-passwords`, and the receiver applies them only with `--with-passwords`; otherwise it prints "did not take a password ...".
 - Receiver: `Clipboard::set_secret` writes with arboard's `exclude_from_history` (macOS ConcealedType; Windows history + cloud + monitoring formats; Linux KDE password hint). A timer in `run_sync_with` clears it after `SECRET_TTL` (30 s) if the clipboard still holds it (a newer copy is left alone). It is also cleared when the session ends (disconnect, `forget`) and on Ctrl+C (`SystemClipboard::wipe_secret`).
 - [x] Tests: `password_moves_when_both_opt_in_and_is_cleared`, `receiver_without_opt_in_drops_passwords`, the existing `sensitive_clip_is_never_sent` (default off), `clip_kinds_parse`, CLI `sync_with_passwords_flag_is_accepted_and_typos_are_not`.
@@ -149,8 +149,8 @@ Apple's Passwords app puts only `public.utf8-plain-text` + `NSStringPboardType` 
 
 ## Slice 2c — Pairing (built 2026-12-01)
 
-- **Device key:** `device.key` (hex, owner-only) in the config folder (`CLIPMESH_HOME`, `%APPDATA%\clipmesh`, `~/Library/Application Support/clipmesh`, `~/.config/clipmesh`) → the connection code stays the same across restarts.
-- **Pairing:** `clipd pair` shows a 6-digit code (valid 5 min, 5 failed attempts; sync attempts from other paired devices do not count) and announces itself by UDP broadcast on port 47823; `clipd pair <code>` on the same network finds it; across networks `clipd pair <connection-code> <code>`. Protocol `clipmesh/pair/0`: SPAKE2 (symmetric, identity = label + both device keys sorted) → key confirmation bound to each device key → names swapped (computer name, cleaned, max 64 chars). The beacon is only a hint; the code decides.
+- **Device key:** `device.key` (hex, owner-only) in the config folder (`OMNIHAND_HOME`, `%APPDATA%\omnihand`, `~/Library/Application Support/omnihand`, `~/.config/omnihand`) → the connection code stays the same across restarts.
+- **Pairing:** `clipd pair` shows a 6-digit code (valid 5 min, 5 failed attempts; sync attempts from other paired devices do not count) and announces itself by UDP broadcast on port 47823; `clipd pair <code>` on the same network finds it; across networks `clipd pair <connection-code> <code>`. Protocol `omnihand/pair/0`: SPAKE2 (symmetric, identity = label + both device keys sorted) → key confirmation bound to each device key → names swapped (computer name, cleaned, max 64 chars). The beacon is only a hint; the code decides.
 - **Paired list:** `paired-devices.txt`, one `<code> <name>` per line; broken lines are never trusted. `clipd devices`, `clipd forget <name-or-code>`.
 - **Sync:** `clipd sync` (no code): unknown devices are closed with code 3 before any clip; of two paired devices the one with the smaller key dials (retry every 5 s), the other waits; one peer at a time (multi-peer fan-out = later). The refused side is told to pair again.
 - Tests: SPAKE2 same/wrong code, confirmation bound to keys, garbage message; live-network pairing with names; wrong code fails both sides; unpaired device refused for sync; paired list parse/remove; key created once, damaged key not replaced; CLI errors.

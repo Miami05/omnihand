@@ -45,7 +45,7 @@ pub struct Status {
     /// [`REFUSED_BACKOFF`]); cleared by a new pairing, a forget, or a session
     /// with it.
     pub refused_by: Option<String>,
-    /// Every paired device, then every unpaired clipmesh device nearby.
+    /// Every paired device, then every unpaired omnihand device nearby.
     pub devices: Vec<DeviceStatus>,
     /// Pause is on: nothing is sent or applied.
     pub paused: bool,
@@ -98,7 +98,7 @@ pub enum DeviceState {
     Nearby,
     /// Paired, but neither syncing nor seen on this network.
     NotNearby,
-    /// A clipmesh device on this network that is not paired with us.
+    /// A omnihand device on this network that is not paired with us.
     NearbyUnpaired,
 }
 
@@ -243,7 +243,7 @@ pub struct EngineHandle {
 }
 
 /// Starts the engine with the system clipboard. Fails at once (with "already
-/// running") if another clipmesh holds this device's lock.
+/// running") if another omnihand holds this device's lock.
 pub fn start(
     dir: PathBuf,
     opts: Options,
@@ -299,7 +299,7 @@ where
     let (done_tx, done) = watch::channel(None);
     let engine_shared = shared.clone();
     let thread = std::thread::Builder::new()
-        .name("clipmesh-engine".into())
+        .name("omnihand-engine".into())
         .spawn(move || {
             let result = match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -346,7 +346,7 @@ impl EngineHandle {
         self.inner
             .cmd
             .send(cmd)
-            .map_err(|_| anyhow!("clipmesh has stopped"))
+            .map_err(|_| anyhow!("omnihand has stopped"))
     }
 
     /// The latest status.
@@ -418,7 +418,7 @@ impl EngineHandle {
     pub async fn pair_host(&self) -> anyhow::Result<HostPairing> {
         let (tx, rx) = oneshot::channel();
         self.send(Cmd::Host(tx))?;
-        rx.await.map_err(|_| anyhow!("clipmesh has stopped"))?
+        rx.await.map_err(|_| anyhow!("omnihand has stopped"))?
     }
 
     /// Types `pin` (shown on the other device). Replaces a pairing already in
@@ -430,7 +430,7 @@ impl EngineHandle {
         let (tx, rx) = oneshot::channel();
         self.send(Cmd::Join(target, pin.to_owned(), tx))?;
         rx.await
-            .map_err(|_| anyhow!("pairing was cancelled or clipmesh stopped"))?
+            .map_err(|_| anyhow!("pairing was cancelled or omnihand stopped"))?
     }
 
     /// Stops a pairing in progress (the shown code becomes invalid).
@@ -442,7 +442,7 @@ impl EngineHandle {
     pub async fn endpoint_addr(&self) -> anyhow::Result<EndpointAddr> {
         let (tx, rx) = oneshot::channel();
         self.send(Cmd::Addr(tx))?;
-        rx.await.map_err(|_| anyhow!("clipmesh has stopped"))
+        rx.await.map_err(|_| anyhow!("omnihand has stopped"))
     }
 
     /// Remembers where a device can be reached, for when the network lookup
@@ -481,7 +481,7 @@ impl EngineHandle {
         let end = std::time::Instant::now() + limit;
         while self.inner.done.borrow().is_none() {
             if std::time::Instant::now() >= end {
-                bail!("clipmesh did not stop within {limit:?}");
+                bail!("omnihand did not stop within {limit:?}");
             }
             std::thread::sleep(Duration::from_millis(10));
         }

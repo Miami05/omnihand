@@ -1,4 +1,4 @@
-//! clipd — the clipmesh command-line tool and (later) background daemon.
+//! clipd — the omnihand command-line tool and (later) background daemon.
 
 mod pair;
 
@@ -143,7 +143,7 @@ async fn check_clipboard() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Lists the paired devices and the clipmesh devices on this network. Looks for
+/// Lists the paired devices and the omnihand devices on this network. Looks for
 /// a few seconds without announcing itself, so it also works while sync runs.
 async fn devices() -> anyhow::Result<()> {
     let dir = config::dir()?;

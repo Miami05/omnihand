@@ -29,11 +29,11 @@ async fn online(status: &mut watch::Receiver<Status>) -> anyhow::Result<()> {
             match &status.borrow_and_update().phase {
                 Phase::Online => return Ok(()),
                 Phase::Failed(e) => return Err(anyhow!("{e}")),
-                Phase::Stopped => return Err(anyhow!("clipmesh stopped")),
+                Phase::Stopped => return Err(anyhow!("omnihand stopped")),
                 _ => {}
             }
             if status.changed().await.is_err() {
-                return Err(anyhow!("clipmesh stopped"));
+                return Err(anyhow!("omnihand stopped"));
             }
         }
     };
@@ -85,7 +85,7 @@ pub async fn host() -> anyhow::Result<()> {
         let peer = pairing
             .result
             .await
-            .map_err(|_| anyhow!("clipmesh stopped"))?
+            .map_err(|_| anyhow!("omnihand stopped"))?
             .map_err(|e| {
                 if format!("{e:#}").contains("too many failed attempts") {
                     anyhow!("too many failed attempts - run  clipd pair  again for a new code")

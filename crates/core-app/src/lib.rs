@@ -1,4 +1,4 @@
-//! core-app — the clipmesh engine shared by the `clipd` CLI and the tray app:
+//! core-app — the omnihand engine shared by the `clipd` CLI and the tray app:
 //! settings and paired devices on disk, the real system clipboard, and the sync
 //! engine.
 

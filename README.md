@@ -1,38 +1,40 @@
-# clipmesh
+# omnihand
 
-[![CI](https://github.com/Miami05/clipmesh/actions/workflows/ci.yml/badge.svg)](https://github.com/Miami05/clipmesh/actions/workflows/ci.yml)
+[![CI](https://github.com/Miami05/omnihand/actions/workflows/ci.yml/badge.svg)](https://github.com/Miami05/omnihand/actions/workflows/ci.yml)
 
-**Copy on one computer, paste on the other.** clipmesh keeps the clipboard of your Windows PC and
+**Copy on one computer, paste on the other.** omnihand keeps the clipboard of your Windows PC and
 your Mac in sync. It is open source and end-to-end encrypted, needs no account, and uses no cloud
 that could read what you copy.
 
+*Formerly **clipmesh**. Renamed in v0.1.1, because several other projects already use that name.*
+
 **Status: v0.1 alpha.** Text syncs between two paired computers (Windows ↔ macOS). This is
-Phase 2 of a [12-phase roadmap](docs/superpowers/specs/2026-12-01-clipmesh-design.md) toward full
+Phase 2 of a [12-phase roadmap](docs/superpowers/specs/2026-12-01-omnihand-design.md) toward full
 continuity across Windows, macOS, iPhone and Android: files, then screens.
 
 ## Install
 
-Download the installer from the [latest release](https://github.com/Miami05/clipmesh/releases):
+Download the installer from the [latest release](https://github.com/Miami05/omnihand/releases):
 
 | System | File |
 |---|---|
-| Windows 10/11 (64-bit) | `clipmesh_0.1.0_x64-setup.exe` (installs for your user, no admin needed) |
-| macOS 11 or later (Apple silicon and Intel) | `clipmesh_0.1.0_universal.dmg` |
+| Windows 10/11 (64-bit) | `omnihand_0.1.0_x64-setup.exe` (installs for your user, no admin needed) |
+| macOS 11 or later (Apple silicon and Intel) | `omnihand_0.1.0_universal.dmg` |
 
 The builds are **not signed** yet, so both systems warn once:
 
 - **Windows:** "Windows protected your PC" → click **More info** → **Run anyway**.
-- **macOS:** open the `.dmg` and drag **clipmesh** into **Applications**, then start it. When macOS
+- **macOS:** open the `.dmg` and drag **omnihand** into **Applications**, then start it. When macOS
   says it cannot check the app, open **System Settings → Privacy & Security**, scroll down to
-  *"clipmesh" was blocked…*, and click **Open Anyway**.
+  *"omnihand" was blocked…*, and click **Open Anyway**.
 
 You can check the download against `SHA256SUMS.txt` in the release:
-`certutil -hashfile clipmesh_0.1.0_x64-setup.exe SHA256` (Windows) or
-`shasum -a 256 clipmesh_0.1.0_universal.dmg` (macOS).
+`certutil -hashfile omnihand_0.1.0_x64-setup.exe SHA256` (Windows) or
+`shasum -a 256 omnihand_0.1.0_universal.dmg` (macOS).
 
 ## Use
 
-1. Start clipmesh on both computers. It lives in the tray (Windows) or the menu bar (macOS). The
+1. Start omnihand on both computers. It lives in the tray (Windows) or the menu bar (macOS). The
    icon is **green** while syncing and grey otherwise.
 2. **Pair once:** on one computer choose **Pair a new device… → Show code**. On the other, choose
    **Pair a new device… → Enter code** and type the 6 digits. On different networks, also type the
@@ -49,7 +51,7 @@ The menu shows each paired device (connected, nearby or not nearby), and has:
 
 > **Important: browser passwords are not recognised yet.** A password copied from the password
 > manager of **Edge, Chrome, Firefox or Safari**, or from a website, looks like normal text to
-> clipmesh and is synced like any other copy, even with *Also sync passwords* off. Click
+> omnihand and is synced like any other copy, even with *Also sync passwords* off. Click
 > **Pause** before copying such a password. Automatic detection is planned for the next version.
 
 ## Limits of v0.1
@@ -82,18 +84,18 @@ clipd sync                      clipd sync
 clipd devices                   # who is paired / nearby
 ```
 
-`clipd sync --with-passwords` also syncs passwords (both sides must opt in). Only one clipmesh
+`clipd sync --with-passwords` also syncs passwords (both sides must opt in). Only one omnihand
 runs per computer, so `clipd sync` refuses to start while the app runs.
 
 ## Build from source
 
 ```sh
-cargo run --release -p clipmesh-tray   # the app
+cargo run --release -p omnihand-tray   # the app
 cargo test --workspace                 # all tests
 ```
 
 On Linux, leave the app out (it needs webkit2gtk; the Linux app is Phase 8):
-`cargo test --workspace --exclude clipmesh-tray`. Installers are built by
+`cargo test --workspace --exclude omnihand-tray`. Installers are built by
 [`release.yml`](.github/workflows/release.yml) on a `v*` tag.
 
 ## License

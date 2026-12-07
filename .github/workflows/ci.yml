@@ -21,7 +21,7 @@ jobs:
           - os: macos-latest
             skip: ""
           - os: ubuntu-latest
-            skip: "--exclude clipmesh-tray"
+            skip: "--exclude omnihand-tray"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

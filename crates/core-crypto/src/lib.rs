@@ -1,4 +1,4 @@
-//! core-crypto — clipmesh cryptography: pairing two devices with a short code.
+//! core-crypto — omnihand cryptography: pairing two devices with a short code.
 
 pub mod pairing;
 

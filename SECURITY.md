@@ -1,18 +1,18 @@
 # Security Policy
 
-clipmesh handles clipboard contents, which can include sensitive data. Please **do not** open public
+omnihand handles clipboard contents, which can include sensitive data. Please **do not** open public
 issues for security problems.
 
 Report vulnerabilities privately through
-[GitHub Security Advisories](https://github.com/Miami05/clipmesh/security/advisories/new).
+[GitHub Security Advisories](https://github.com/Miami05/omnihand/security/advisories/new).
 You will get a reply as soon as possible.
 
-clipmesh is an **alpha**. It has not had an external security audit.
+omnihand is an **alpha**. It has not had an external security audit.
 
-## How clipmesh protects your clipboard (v0.1)
+## How omnihand protects your clipboard (v0.1)
 
 **Device keys.** Each computer creates its own Ed25519 key on first start (`device.key` in the
-clipmesh config folder). Its public half is the device's identity. Nothing is stored in a cloud
+omnihand config folder). Its public half is the device's identity. Nothing is stored in a cloud
 and there is no account.
 
 **Pairing.** One computer shows a 6-digit code and the other types it. The two check the code with
@@ -31,12 +31,12 @@ run by n0, the iroh maintainers.
 copy counts as a password when the clipboard is marked as one (password managers mark their copies:
 `ExcludeClipboardContentFromMonitorProcessing` and related formats on Windows, the nspasteboard.org
 types on macOS), or on macOS when it was copied in Apple Passwords, Keychain Access, 1Password,
-Bitwarden or KeePassXC. If clipmesh cannot tell, it treats the copy as a password. The receiving
+Bitwarden or KeePassXC. If omnihand cannot tell, it treats the copy as a password. The receiving
 computer writes a received password with the same markers, so it stays out of Windows clipboard
 history and cloud clipboard. It clears it after 30 seconds if it is still there, and also on Quit,
 logout, sleep, and when the session ends.
 
-## What clipmesh does not protect against (v0.1)
+## What omnihand does not protect against (v0.1)
 
 - **Passwords it does not recognise.** Only a copy marked as a password, or (on macOS) made in
   one of the apps listed above, counts as one. The password managers built into **Edge, Chrome,
@@ -44,12 +44,12 @@ logout, sleep, and when the session ends.
   normal text, even with *Also sync passwords* off, and it is not cleared after 30 seconds. Pause
   sync before copying one. (Seen in testing with Edge on Windows; detection is planned.)
 - **Anyone or anything already on your computer.** Malware or another program running as you can
-  read the clipboard and the clipmesh config folder, as on any computer without clipmesh. On
-  Windows, the config folder (`%APPDATA%\clipmesh`) keeps the default permissions of your user
-  profile; clipmesh does not tighten them further yet. On macOS and Linux it is 0700/0600.
+  read the clipboard and the omnihand config folder, as on any computer without omnihand. On
+  Windows, the config folder (`%APPDATA%\omnihand`) keeps the default permissions of your user
+  profile; omnihand does not tighten them further yet. On macOS and Linux it is 0700/0600.
 - **A paired device.** It gets everything you copy while connected. Forget a device you no longer
   trust, on both sides.
-- **The local network sees that you run clipmesh.** Every computer announces its device key (not
+- **The local network sees that you run omnihand.** Every computer announces its device key (not
   its name) on the local network (mDNS), including public Wi-Fi, so it can be recognised there.
   iroh also publishes the key with the relay it uses to n0's lookup service, so that paired
   devices can find each other from anywhere.

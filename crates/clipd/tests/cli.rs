@@ -11,7 +11,7 @@ fn clipd(args: &[&str]) -> std::process::Output {
 fn version_flag_prints_version() {
     let out = clipd(&["--version"]);
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "clipd 0.1.0\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "clipd 0.1.1\n");
 }
 
 #[test]
@@ -57,11 +57,11 @@ fn send_with_invalid_code_fails() {
 
 /// Runs clipd with its own empty config folder.
 fn clipd_fresh(name: &str, args: &[&str]) -> std::process::Output {
-    let home = std::env::temp_dir().join(format!("clipmesh-cli-{name}-{}", std::process::id()));
+    let home = std::env::temp_dir().join(format!("omnihand-cli-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     let out = Command::new(env!("CARGO_BIN_EXE_clipd"))
         .args(args)
-        .env("CLIPMESH_HOME", &home)
+        .env("OMNIHAND_HOME", &home)
         .output()
         .expect("failed to run clipd");
     let _ = std::fs::remove_dir_all(&home);
