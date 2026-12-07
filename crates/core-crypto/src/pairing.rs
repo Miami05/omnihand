@@ -52,7 +52,7 @@ impl Pairing {
         } else {
             (peer_id, my_id)
         };
-        let mut ident = b"clipmesh-pair/0".to_vec();
+        let mut ident = b"omnihand-pair/0".to_vec();
         ident.extend_from_slice(&lo);
         ident.extend_from_slice(&hi);
         let (state, msg) = Spake2::<Ed25519Group>::start_symmetric(
@@ -76,7 +76,7 @@ impl Pairing {
             .state
             .finish(peer_msg)
             .map_err(|e| anyhow!("bad pairing message: {e:?}"))?;
-        let k = blake3::derive_key("clipmesh pairing confirm v0", &key);
+        let k = blake3::derive_key("omnihand pairing confirm v0", &key);
         Ok(Confirm {
             mine: blake3::keyed_hash(&k, &self.my_id),
             theirs: blake3::keyed_hash(&k, &self.peer_id),

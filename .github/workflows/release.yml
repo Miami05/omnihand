@@ -77,4 +77,4 @@ jobs:
           notes="docs/release-notes/${TAG}.md"
           test -f "$notes" || { echo "missing $notes"; exit 1; }
           gh release create "$TAG" dist/* --draft --prerelease \
-            --title "clipmesh ${TAG} (alpha)" --notes-file "$notes"
+            --title "omnihand ${TAG} (alpha)" --notes-file "$notes"

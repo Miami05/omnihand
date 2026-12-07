@@ -1,5 +1,5 @@
-//! Devices around you: every clipmesh device announces itself on the local
-//! network (mDNS, service `_clipmesh._udp.local`) and listens for the others.
+//! Devices around you: every omnihand device announces itself on the local
+//! network (mDNS, service `_omnihand._udp.local`) and listens for the others.
 //!
 //! Only device keys (and addresses) are announced, no names: iroh would also
 //! publish extra data to its public lookup service. Being "nearby" proves
@@ -28,8 +28,8 @@ use tokio::time::Instant;
 
 use crate::node::Node;
 
-/// mDNS service name: only clipmesh devices see each other, not other iroh apps.
-pub const SERVICE: &str = "clipmesh";
+/// mDNS service name: only omnihand devices see each other, not other iroh apps.
+pub const SERVICE: &str = "omnihand";
 /// The listener is replaced this often (heals a listener that died silently).
 const REBUILD: Duration = Duration::from_secs(60);
 /// After a rebuild, devices the old listener saw count until the new one had
@@ -38,7 +38,7 @@ const WARM_UP: Duration = Duration::from_secs(5);
 /// A device that went quiet still counts as nearby this long (Wi-Fi hiccups).
 const GRACE: Duration = Duration::from_secs(10);
 
-/// The clipmesh devices currently seen on the local network (without this one).
+/// The omnihand devices currently seen on the local network (without this one).
 /// Stops watching when dropped.
 pub struct Nearby {
     rx: watch::Receiver<BTreeSet<EndpointId>>,

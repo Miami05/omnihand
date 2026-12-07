@@ -1,4 +1,4 @@
-//! A clipmesh peer: an iroh endpoint that sends or receives framed text lines.
+//! A omnihand peer: an iroh endpoint that sends or receives framed text lines.
 
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use tokio::time::timeout;
 use crate::frame;
 
 /// Application protocol identifier for the Phase 1 text channel.
-pub const ALPN: &[u8] = b"clipmesh/text/0";
+pub const ALPN: &[u8] = b"omnihand/text/0";
 
 /// Max time for a connection handshake plus opening the text stream.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -34,7 +34,7 @@ pub(crate) const CLOSE_REFUSED: u32 = 3;
 /// no code is shown, or too many attempts at once). Not "unknown device".
 pub(crate) const CLOSE_BUSY: u32 = 4;
 
-/// A local clipmesh peer.
+/// A local omnihand peer.
 pub struct Node {
     pub(crate) ep: Endpoint,
     /// Addresses learnt outside the network lookup (see [`Node::add_addr`]).

@@ -8,10 +8,10 @@
 
 **Tech Stack:** iroh 1.5, tokio 1, anyhow.
 
-**Spec:** `docs/superpowers/specs/2026-12-01-clipmesh-design.md` §6 Phase 1
+**Spec:** `docs/superpowers/specs/2026-12-01-omnihand-design.md` §6 Phase 1
 
 ## Global Constraints
-- ALPN exactly `b"clipmesh/text/0"`.
+- ALPN exactly `b"omnihand/text/0"`.
 - Frame = u32 big-endian length + UTF-8 bytes; `MAX_FRAME = 1_048_576` bytes; larger → error, never allocate it.
 - No `unwrap()`/`expect()` in library or binary code paths reachable by user input.
 - Phase 0 rules still hold: fmt, clippy `-D warnings`, CI green on 3 OSes.

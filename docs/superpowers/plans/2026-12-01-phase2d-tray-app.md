@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 2024 (MSVC on Windows), iroh 1.5 + `iroh-mdns-address-lookup`, Tauri 2 (tray + one small window, plain HTML/JS, no bundler), `tauri-plugin-autostart`, `tauri-plugin-single-instance`, GitHub Actions for release builds.
 
-**Spec:** `docs/superpowers/specs/2026-12-01-clipmesh-design.md` (Phase 2 row) + plan `2026-12-01-phase2-clipboard-sync.md` ("Slice 2d" owner requirements and review notes).
+**Spec:** `docs/superpowers/specs/2026-12-01-omnihand-design.md` (Phase 2 row) + plan `2026-12-01-phase2-clipboard-sync.md` ("Slice 2d" owner requirements and review notes).
 
 ## Global Constraints
 
@@ -37,7 +37,7 @@
 - `Engine::start(dir) -> anyhow::Result<(EngineHandle, watch::Receiver<Status>)>`
 - `EngineHandle::{pause(bool), set_passwords(bool), forget(id), pair_host() -> PairCode, pair_join(Option<EndpointId>, pin), shutdown()}`. `shutdown` wipes a received password.
 - `Status { devices: Vec<DeviceStatus { id, name, state: Connected|Nearby|NotNearby|NearbyUnpaired }>, paused, passwords }`
-- A single-instance lock file, `clipmesh.lock`, in the config dir (exclusive OS lock). The second instance gets the error "clipmesh is already running".
+- A single-instance lock file, `omnihand.lock`, in the config dir (exclusive OS lock). The second instance gets the error "omnihand is already running".
 
 **Steps:**
 - Move the code.
@@ -63,19 +63,19 @@
 **Steps:**
 - Add `iroh-mdns-address-lookup` to the node.
 - Nearby = seen by mDNS or by the UDP beacon in the last 30 s.
-- The state of each paired device is computed from whether the session is live and whether the device was seen nearby. Unpaired clipmesh devices seen nearby → `NearbyUnpaired`.
+- The state of each paired device is computed from whether the session is live and whether the device was seen nearby. Unpaired omnihand devices seen nearby → `NearbyUnpaired`.
 - `clipd devices` prints the states.
-- The beacon only says "clipmesh device here" (id + name). It carries no secrets, and pairing still needs the 6-digit code.
+- The beacon only says "omnihand device here" (id + name). It carries no secrets, and pairing still needs the 6-digit code.
 
 **Tests:**
 - `status_moves_connected_then_not_nearby` (two nodes, one closes);
 - `unpaired_neighbour_shows_as_nearby_unpaired`;
 - `relay_still_connects_without_mdns` (local discovery disabled).
 
-**As built (2026-12-02):** `core_net::Node::nearby(announce)` = iroh-mdns-address-lookup 0.6 with service `clipmesh` → `watch<BTreeSet<EndpointId>>`. **No names announced** (iroh user data would also go to the public n0 lookup) → unpaired devices show as `device 1a2b3c`. Engine: `Status { connected, connected_id, devices: Vec<DeviceStatus> }` kept fresh by `track_devices` (nearby change / connect / 3 s). `clipd devices` = 3 s look without announcing (works while sync runs); `clipd sync` prints `devices: ...` on every change. Discovery failure is not fatal. Test `two_devices_see_each_other...` is `#[ignore]` (needs multicast; passes locally in 3 s). The UDP pairing beacon stays as is (pairing via the engine = 2d.3).
+**As built (2026-12-02):** `core_net::Node::nearby(announce)` = iroh-mdns-address-lookup 0.6 with service `omnihand` → `watch<BTreeSet<EndpointId>>`. **No names announced** (iroh user data would also go to the public n0 lookup) → unpaired devices show as `device 1a2b3c`. Engine: `Status { connected, connected_id, devices: Vec<DeviceStatus> }` kept fresh by `track_devices` (nearby change / connect / 3 s). `clipd devices` = 3 s look without announcing (works while sync runs); `clipd sync` prints `devices: ...` on every change. Discovery failure is not fatal. Test `two_devices_see_each_other...` is `#[ignore]` (needs multicast; passes locally in 3 s). The UDP pairing beacon stays as is (pairing via the engine = 2d.3).
 - Reviews: Sol (separate silent listener; no busy loop when discovery is off; `clipd devices` hides its own sync). Fable found that swarm-discovery's receiver dies for good on one oversized mDNS packet (Windows WSAEMSGSIZE) without telling anyone. Fix: the announcer is an `Announcer` wrapper registered once on the endpoint, and its inner mDNS instance is replaced every 60 s (it gets the last published addresses). The silent listener is rebuilt at the same pace with a 5 s warm-up carry-over, and a vanished device counts for 10 s more (`Seen`, unit-tested). Live tests: seen in about 3 s; stays visible across the rebuild (75 s test). Known: no goodbye packet (a device that leaves shows "not nearby" after about 2–3 s plus the 10 s grace); the stable key is announced on every network (trackable on public Wi-Fi; an option to turn off announcing is for 2d.3 settings); `clipd devices` can't see a relay-only connection (it shows "not nearby", which is correct for the network).
 - Hardening from the 2c review, re-checked against the current code on 2026-12-02. **Already fixed in 2d.1/earlier:** forget counts at once (the list is re-read each round), every failed pairing attempt counts toward `MAX_FAILED`, the device lock stops two endpoints with the same key, the temp file is fresh per process, an incoming attempt no longer restarts dialling, and dialling rotates so a peer that keeps hanging up can't starve the others. **Fixed now:** `Paired::update` puts pairing and `clipd forget` under one short `files.lock`, so neither can undo the other. First-time key creation runs under the same lock, so `clipd devices` and sync starting at once get one key. A `wrong-code` answer during the network search no longer ends it: the joiner keeps looking for 3 s (still ≤ 3 devices = 3 guesses), so a fake beacon can't block the real device.
-- **Known, moved to 2d.3** (pairing moves into the engine/UI there): the host checks pairing attempts one at a time, so stalled fake attempts use up the 5-minute window and the 5 failures. The PIN is a command-line argument (the UI's input box replaces it). Pairing has no "saved" acknowledgement. That changes the `clipmesh/pair/0` wire format, so both sides change together. Windows doesn't tighten the folder's access list (Unix sets 0700/0600).
+- **Known, moved to 2d.3** (pairing moves into the engine/UI there): the host checks pairing attempts one at a time, so stalled fake attempts use up the 5-minute window and the 5 failures. The PIN is a command-line argument (the UI's input box replaces it). Pairing has no "saved" acknowledgement. That changes the `omnihand/pair/0` wire format, so both sides change together. Windows doesn't tighten the folder's access list (Unix sets 0700/0600).
 
 ## 2d.3 — The tray app (`apps/tray`, Tauri 2)
 
@@ -108,12 +108,12 @@
   - Up to 4 attempts run at once.
   - A guess is taken from the 5-guess budget the moment a joiner's confirmation frame arrives, before it is checked. Attempts running side by side therefore cannot get more than 5 guesses between them. With no guess left, the attempt ends unanswered.
   - An attempt that has not guessed within 10 s is dropped and costs nothing. When all slots are full, a new attempt pushes out the oldest one that has not guessed; one that has guessed is never pushed out.
-- **`clipmesh/pair/1` with a "saved" step.**
+- **`omnihand/pair/1` with a "saved" step.**
   - Order: H checks J's guess, then sends its confirmation and name. J sends its name. H stores J and says `saved`. J stores H only then, and says `saved`. Without J's `saved`, H takes its entry back, restoring the earlier name if the device was already paired. A drop guard does this on every way out: error, timeout, or the attempt being cancelled.
   - Residual, documented: if J's last `saved` is lost, only J lists H. Their sync is then refused with "pair again"; never the reverse.
-  - `/0` is gone, and the beacon is `clipmesh-pair/1`. `clipd pair` uses the same code (engine in pairing-only mode: no clipboard, no mDNS).
+  - `/0` is gone, and the beacon is `omnihand-pair/1`. `clipd pair` uses the same code (engine in pairing-only mode: no clipboard, no mDNS).
 - **Pause counter (the 2d.1 leftover).** `Control::pauses` counts every switch to paused. A pause and resume that the sync loop never saw separately therefore still keep the copy made in between at home.
-- **Tray app.** `apps/tray` is crate `clipmesh-tray`: Tauri 2.13, plain HTML/JS, `withGlobalTauri`, CSP `'self'`, capabilities limited to event listen/unlisten.
+- **Tray app.** `apps/tray` is crate `omnihand-tray`: Tauri 2.13, plain HTML/JS, `withGlobalTauri`, CSP `'self'`, capabilities limited to event listen/unlisten.
   - **Tray and menu:** the tray is green while syncing and grey otherwise. The menu lists the devices with their states, then Pause, Also sync passwords, Start at login, Pair a new device… and Quit.
   - **Window:** Show code (the 6 digits plus the connection code), Enter code (6 boxes, paste works, optional connection code), and the devices with Forget (confirmed in the page with a second click: wry has no macOS `confirm()` panel). Peer names are set only with `textContent`, and the PIN never goes on a command line.
   - **macOS:** `ActivationPolicy::Accessory`, so there is no Dock icon.
@@ -130,7 +130,7 @@
   - Turning it on (menu or window) first asks one native question (`tauri-plugin-dialog`, "Turn on" / "Cancel"). It explains that copied passwords go to paired devices that also have it on, and are cleared there after 30 s. Only one question shows at a time. Cancel leaves it off; the menu and window are redrawn so a tick set by the click goes back. Turning it off needs no question.
   - Tests: `peer_password_setting_shows_live_on_both_sides` (engine; unknown before connect and after the peer stops, off/on toggled live on either side, held-back counted once while B's clipboard stays untouched), `held_back_password_is_reported_only_when_the_peer_refuses` (core-clip), and the tray's `password_line_follows_both_sides` and `held_back_notice_names_the_device_and_is_rate_limited`.
   - Local check (Windows, scratch config): the window shows the switch. Cancel keeps it off; Turn on shows "on here, no device connected"; off saves `passwords=off` with no question; `--quit` ends the app. Not seen locally: the notification and the "syncing"/warning lines with a real second device, and the macOS dialog/notification.
-- **CI.** The tray is a workspace member, so there is one `Cargo.lock`, `-p` works, and the local gates cover it. The ubuntu leg passes `--exclude clipmesh-tray`, because Tauri needs webkit2gtk and the Linux app is Phase 8. Windows and macOS build and test it. `cargo test` now runs with `--locked`.
+- **CI.** The tray is a workspace member, so there is one `Cargo.lock`, `-p` works, and the local gates cover it. The ubuntu leg passes `--exclude omnihand-tray`, because Tauri needs webkit2gtk and the Linux app is Phase 8. Windows and macOS build and test it. `cargo test` now runs with `--locked`.
 - **Tests:**
   - `core-net/tests/pairing.rs`: both store, a host cancelled before the joiner confirmed keeps nothing, wrong code stores nothing, a joiner that cannot store makes the host take it back, a host that cannot store means the joiner stores nothing, no guess left means no answer.
   - `core-app/tests/engine.rs` (two or three engines in one process, direct connections only):
@@ -150,7 +150,7 @@
   - Two attempts of one device against one code: the host shares one `FileStore` per code; the entry from before is restored only when the last open save is taken back.
   - Host cancelled or quit at the last step: the joiner takes its own save back when its `saved` cannot be sent or the host closes with anything but `CLOSE_OK` (silence still keeps it, as documented).
   - The Show code pane hides the code whenever the engine leaves "waiting" (joining, idle).
-  - `clipmesh-tray --quit` with no copy running exits before the engine starts.
+  - `omnihand-tray --quit` with no copy running exits before the engine starts.
 - **Astra/Fable review (2026-12-03), fixed:**
   - A failed or cancelled re-pair no longer brings back a device that was forgotten meanwhile: `FileStore::undo` leaves a device that is gone from the list gone, and a save that finds the device absent resets the remembered earlier entry (forget between two attempts of one device). Test `failed_repair_vs_forget`.
   - Provisional pairings: a save is provisional until the other side confirms (`PairStore::keep`: H on J's `saved`, J on H's `CLOSE_OK`). The engine trusts a device for sync only if it is paired and not provisional (`pair::Provisional`, in memory; superseded by the pending line on disk, see the next review), so an attempt that is rolled back never synced. The joiner's save sits in a drop guard: dropped before its `saved` went out it is taken back, after it kept (as on silence), so a cancelled join never stays provisional (test `joiner_cancelled_after_its_save_does_not_stay_provisional`). Tests `saves_are_untrusted_until_kept` (renamed), `a_pairing_not_confirmed_yet_cannot_sync`, and the `finals` checks in `pairing.rs`.
@@ -236,12 +236,12 @@
   - Windows builds the NSIS installer, macOS the universal `.dmg` (both targets), each after `cargo test --locked`. The Tauri CLI is pinned with `npx @tauri-apps/cli@2.13.0`, matching tauri 2.13.0 in Cargo.lock.
   - An ubuntu job writes `SHA256SUMS.txt` and creates a **draft prerelease**, with notes from `docs/release-notes/<tag>.md`; it fails if that file is missing.
 - Rewritten for 0.1: the README (install with SmartScreen/Gatekeeper clicks, use, limits, how it works), SECURITY.md (what is protected, what is not) and `docs/release-notes/v0.1.0.md`.
-- Local check: `npx @tauri-apps/cli@2.13.0 build --bundles nsis` produces `clipmesh_0.1.0_x64-setup.exe` (5.8 MiB).
+- Local check: `npx @tauri-apps/cli@2.13.0 build --bundles nsis` produces `omnihand_0.1.0_x64-setup.exe` (5.8 MiB).
 
 ## Open decisions (owner)
 
 - Signing: **unsigned v0.1** (recommended) vs paying for certificates now (Apple 99 €/yr; a Windows certificate costs more).
-- Name/icon: keep "clipmesh" plus a simple generated icon for v0.1.
+- Name/icon: keep "omnihand" plus a simple generated icon for v0.1.
 
 **Owner end-to-end test with installed apps (2026-12-04):**
 - Installed Windows app ↔ Mac app (dmg built locally). Copies go both ways.
@@ -251,7 +251,7 @@
   - A real password copied from Edge's password manager on Windows reached the Mac with passwords **off** on Windows.
   - The clip had no marker formats (only UnicodeText/Text), so it counted as normal text; it was also not cleared after 30 s.
   - For v0.1 this is documented prominently (README warning box, SECURITY.md, release notes): Pause before copying one.
-- The **macOS "Password not sent" notification appears** (Mac on, Windows off, after the owner allowed clipmesh notifications). An earlier "no notification" happened because passwords were off on the Mac, so there was nothing to warn about.
+- The **macOS "Password not sent" notification appears** (Mac on, Windows off, after the owner allowed omnihand notifications). An earlier "no notification" happened because passwords were off on the Mac, so there was nothing to warn about.
 
 ## Next after v0.1 — 2f: browser passwords (owner, 2026-12-04)
 

@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust stable (1.100.x), Cargo workspace, GitHub Actions.
 
-**Spec:** `docs/superpowers/specs/2026-12-01-clipmesh-design.md` (§6 Phase 0, §7 repo layout)
+**Spec:** `docs/superpowers/specs/2026-12-01-omnihand-design.md` (§6 Phase 0, §7 repo layout)
 
 ## Global Constraints
 
@@ -51,7 +51,7 @@
 ### Task 2: Repo hygiene
 
 **Files:**
-- Create: `LICENSE-MIT`, `LICENSE-APACHE` (standard texts, copyright "2026 Miami05 and clipmesh contributors"), `README.md` (one-paragraph goal, status "Phase 0", build: `cargo test --workspace`), `SECURITY.md` (report privately via GitHub Security Advisories), `.gitignore` (`/target`), `.gitattributes` (`* text=auto eol=lf`), `rust-toolchain.toml` (`channel = "stable"`, components rustfmt, clippy)
+- Create: `LICENSE-MIT`, `LICENSE-APACHE` (standard texts, copyright "2026 Miami05 and omnihand contributors"), `README.md` (one-paragraph goal, status "Phase 0", build: `cargo test --workspace`), `SECURITY.md` (report privately via GitHub Security Advisories), `.gitignore` (`/target`), `.gitattributes` (`* text=auto eol=lf`), `rust-toolchain.toml` (`channel = "stable"`, components rustfmt, clippy)
 - Test: `crates/clipd/tests/licence.rs`
 
 **Interfaces:** Consumes the workspace from Task 1.
@@ -70,4 +70,4 @@
 - [ ] **Step 1: Push** branch `phase0-setup`.
 - [ ] **Step 2: Verify** `gh run watch` → all three jobs green.
 - [ ] **Step 3: Merge** to `main` (fast-forward) after the user agrees; add CI badge to README.
-- [ ] **Step 4: Manual check on the Mac (user):** `git clone https://github.com/Miami05/clipmesh && cd clipmesh && cargo test --workspace` → all pass.
+- [ ] **Step 4: Manual check on the Mac (user):** `git clone https://github.com/Miami05/omnihand && cd omnihand && cargo test --workspace` → all pass.

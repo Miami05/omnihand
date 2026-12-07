@@ -16,11 +16,11 @@ use crate::node::{
 
 /// Application protocol identifier for clipboard sync.
 /// `/1`: every clip carries a kind tag (normal text or password).
-pub const CLIP_ALPN: &[u8] = b"clipmesh/clip/1";
+pub const CLIP_ALPN: &[u8] = b"omnihand/clip/1";
 
 /// First frame the connecting side sends. QUIC only announces a stream on its first
 /// write, so this lets the accepting side start without waiting for a real copy.
-const HELLO: &str = "clipmesh-clip-hello/1";
+const HELLO: &str = "omnihand-clip-hello/1";
 
 /// Kind tags: the first character of every clip frame.
 const KIND_TEXT: char = 't';

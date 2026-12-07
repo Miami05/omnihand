@@ -1,4 +1,4 @@
-//! clipmesh tray / menu-bar app: keeps the clipboard in sync with no Terminal.
+//! omnihand tray / menu-bar app: keeps the clipboard in sync with no Terminal.
 //!
 //! The engine (`core_app::engine`) does the work; this app shows its status
 //! in the tray (green = syncing, grey = nobody), offers the menu (devices,
@@ -52,7 +52,7 @@ const GREY: &[u8] = include_bytes!("../icons/tray-grey.png");
 const STOP_LIMIT: Duration = Duration::from_secs(5);
 /// Sleep gives an app only a moment.
 const SLEEP_LIMIT: Duration = Duration::from_secs(2);
-/// Pause between start attempts while another clipmesh holds the device.
+/// Pause between start attempts while another omnihand holds the device.
 const RETRY: Duration = Duration::from_secs(15);
 
 /// The app's state: the running engine, if any.
@@ -187,7 +187,7 @@ impl AppState {
     fn handle(&self) -> Result<EngineHandle, String> {
         self.life
             .get()
-            .ok_or_else(|| "clipmesh is not running".to_owned())
+            .ok_or_else(|| "omnihand is not running".to_owned())
     }
 
     fn status(&self) -> Status {
@@ -287,7 +287,7 @@ fn notify_held_back(app: &AppHandle, device: Option<&str>) {
     let r = app
         .notification()
         .builder()
-        .title("clipmesh")
+        .title("omnihand")
         .body(held_back_text(device))
         .show();
     if let Err(e) = r {
@@ -367,7 +367,7 @@ fn draw(app: &AppHandle) {
         if let Ok(img) = Image::from_bytes(icon) {
             let _ = tray.set_icon(Some(img));
         }
-        let _ = tray.set_tooltip(Some(format!("clipmesh - {}", dto.headline)));
+        let _ = tray.set_tooltip(Some(format!("omnihand - {}", dto.headline)));
         match build_menu(app, s, &dto.headline, &dto.notices) {
             Ok(menu) => {
                 let _ = tray.set_menu(Some(menu));
@@ -627,7 +627,7 @@ fn main() {
             // there is nothing to quit: end before starting the engine, so no
             // device lock is taken.
             if std::env::args().skip(1).any(|a| a == "--quit") {
-                eprintln!("clipmesh is not running");
+                eprintln!("omnihand is not running");
                 std::process::exit(0);
             }
             // Menu bar only: no Dock icon, no app menu.
@@ -637,7 +637,7 @@ fn main() {
             let menu = build_menu(&handle, &Status::default(), "Starting...", &[])?;
             TrayIconBuilder::with_id(TRAY)
                 .icon(Image::from_bytes(GREY)?)
-                .tooltip("clipmesh")
+                .tooltip("omnihand")
                 .menu(&menu)
                 .show_menu_on_left_click(true)
                 .on_menu_event(|app, event| on_menu(app, event.id().as_ref()))
@@ -702,7 +702,7 @@ mod tests {
     /// back on from the stale file nor run unpaused for a moment.
     #[test]
     fn a_failed_passwords_off_shows_at_once_and_holds_across_a_restart() {
-        let dir = std::env::temp_dir().join(format!("clipmesh-tray-pw-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("omnihand-tray-pw-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let settings = dir.join("settings.txt");
@@ -747,7 +747,7 @@ mod tests {
     /// choice.
     #[test]
     fn settings_changed_around_a_restart_hold_in_the_new_engine() {
-        let dir = std::env::temp_dir().join(format!("clipmesh-tray-life-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("omnihand-tray-life-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         config::Settings { passwords: true }.save(&dir).unwrap();

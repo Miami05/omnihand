@@ -24,8 +24,8 @@ use crate::{config, printable};
 
 /// UDP port for "a device is waiting to pair" announcements.
 pub const BEACON_PORT: u16 = 47823;
-/// `/1`: the waiting device speaks `clipmesh/pair/1` (with the "saved" step).
-const BEACON_PREFIX: &str = "clipmesh-pair/1 ";
+/// `/1`: the waiting device speaks `omnihand/pair/1` (with the "saved" step).
+const BEACON_PREFIX: &str = "omnihand-pair/1 ";
 /// How long a shown code stays valid.
 pub const HOST_WINDOW: Duration = Duration::from_secs(5 * 60);
 /// How long the joiner listens for a waiting device on the network.
@@ -390,9 +390,9 @@ mod tests {
         let msg = format!("{BEACON_PREFIX}{id}");
         assert_eq!(parse_beacon(msg.as_bytes()), Some(id));
         assert_eq!(parse_beacon(b"hello"), None);
-        assert_eq!(parse_beacon(b"clipmesh-pair/1 nope"), None);
+        assert_eq!(parse_beacon(b"omnihand-pair/1 nope"), None);
         assert_eq!(
-            parse_beacon(format!("clipmesh-pair/0 {id}").as_bytes()),
+            parse_beacon(format!("omnihand-pair/0 {id}").as_bytes()),
             None,
             "old /0 hosts are not tried"
         );
@@ -400,7 +400,7 @@ mod tests {
     }
 
     fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("clipmesh-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("omnihand-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

@@ -1,4 +1,4 @@
-// clipmesh pairing window. Plain JS, no bundler. Everything that comes from
+// omnihand pairing window. Plain JS, no bundler. Everything that comes from
 // other devices (names) is set with textContent, never as HTML.
 "use strict";
 

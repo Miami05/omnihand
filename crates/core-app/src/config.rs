@@ -1,8 +1,8 @@
 //! Where clipd keeps its files: this device's key and the list of paired devices.
 //!
-//! Folder: `CLIPMESH_HOME` if set, else `%APPDATA%\clipmesh` (Windows),
-//! `~/Library/Application Support/clipmesh` (macOS), `$XDG_CONFIG_HOME/clipmesh`
-//! or `~/.config/clipmesh` (Linux).
+//! Folder: `OMNIHAND_HOME` if set, else `%APPDATA%\omnihand` (Windows),
+//! `~/Library/Application Support/omnihand` (macOS), `$XDG_CONFIG_HOME/omnihand`
+//! or `~/.config/omnihand` (Linux).
 
 use std::fs;
 use std::io::Write;
@@ -16,20 +16,20 @@ const TRUSTED_FILE: &str = "paired-devices.txt";
 
 /// The config folder (created if missing).
 pub fn dir() -> anyhow::Result<PathBuf> {
-    let d = if let Some(home) = std::env::var_os("CLIPMESH_HOME") {
+    let d = if let Some(home) = std::env::var_os("OMNIHAND_HOME") {
         PathBuf::from(home)
     } else if cfg!(windows) {
         PathBuf::from(std::env::var_os("APPDATA").ok_or_else(|| anyhow!("APPDATA is not set"))?)
-            .join("clipmesh")
+            .join("omnihand")
     } else {
         let home =
             PathBuf::from(std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?);
         if cfg!(target_os = "macos") {
-            home.join("Library/Application Support/clipmesh")
+            home.join("Library/Application Support/omnihand")
         } else if let Some(x) = std::env::var_os("XDG_CONFIG_HOME") {
-            PathBuf::from(x).join("clipmesh")
+            PathBuf::from(x).join("omnihand")
         } else {
-            home.join(".config/clipmesh")
+            home.join(".config/omnihand")
         }
     };
     fs::create_dir_all(&d).with_context(|| format!("cannot create {}", d.display()))?;
@@ -349,9 +349,9 @@ pub struct Lock {
     _file: fs::File,
 }
 
-/// Takes the device lock, or fails if another clipmesh is running here.
+/// Takes the device lock, or fails if another omnihand is running here.
 pub fn lock(dir: &Path) -> anyhow::Result<Lock> {
-    let path = dir.join("clipmesh.lock");
+    let path = dir.join("omnihand.lock");
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -361,7 +361,7 @@ pub fn lock(dir: &Path) -> anyhow::Result<Lock> {
     match file.try_lock() {
         Ok(()) => Ok(Lock { _file: file }),
         Err(fs::TryLockError::WouldBlock) => anyhow::bail!(
-            "clipmesh is already running on this device (clipd sync, clipd pair or the app) - stop it first"
+            "omnihand is already running on this device (clipd sync, clipd pair or the app) - stop it first"
         ),
         Err(fs::TryLockError::Error(e)) => {
             Err(e).with_context(|| format!("cannot lock {}", path.display()))
@@ -413,7 +413,7 @@ mod tests {
 
     #[test]
     fn second_instance_is_refused() {
-        let dir = std::env::temp_dir().join(format!("clipmesh-lock-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("omnihand-lock-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let first = lock(&dir).unwrap();
         let err = lock(&dir).err().expect("second lock must fail");
@@ -428,7 +428,7 @@ mod tests {
         assert_eq!(Settings::parse(""), Settings::default());
         assert!(Settings::parse("passwords=on\n").passwords);
         assert!(!Settings::parse("passwords=yes\njunk\n").passwords);
-        let dir = std::env::temp_dir().join(format!("clipmesh-set-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("omnihand-set-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         assert_eq!(Settings::load(&dir).unwrap(), Settings::default());
         Settings { passwords: true }.save(&dir).unwrap();
@@ -514,7 +514,7 @@ mod tests {
 
     #[test]
     fn concurrent_updates_are_not_lost() {
-        let d = std::env::temp_dir().join(format!("clipmesh-upd-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("omnihand-upd-{}", std::process::id()));
         fs::create_dir_all(&d).unwrap();
         let threads: Vec<_> = (1..=8u8)
             .map(|n| {
@@ -540,7 +540,7 @@ mod tests {
 
     #[test]
     fn concurrent_first_runs_share_one_key() {
-        let d = std::env::temp_dir().join(format!("clipmesh-key2-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("omnihand-key2-{}", std::process::id()));
         fs::create_dir_all(&d).unwrap();
         let threads: Vec<_> = (0..8)
             .map(|_| {
@@ -560,7 +560,7 @@ mod tests {
 
     #[test]
     fn device_key_is_created_once_and_reused() {
-        let d = std::env::temp_dir().join(format!("clipmesh-test-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("omnihand-test-{}", std::process::id()));
         fs::create_dir_all(&d).unwrap();
         let k1 = device_key(&d).unwrap();
         let k2 = device_key(&d).unwrap();
