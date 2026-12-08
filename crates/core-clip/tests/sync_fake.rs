@@ -1054,3 +1054,157 @@ async fn local_copy_event_names_the_app() -> anyhow::Result<()> {
     finish(tasks, node_a).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn text_copied_in_an_ignored_app_syncs_when_copied_again_elsewhere() -> anyhow::Result<()> {
+    let clip_a = MemClipboard::default();
+    let clip_b = MemClipboard::default();
+    let (tasks, node_a, _a_ctl, _b_ctl, mut events) = pair_events(
+        clip_a.clone(),
+        clip_b.clone(),
+        Control::default(),
+        Control::default(),
+        HELD_TTL,
+    )
+    .await?;
+
+    clip_a.set_ignored(true);
+    clip_a.clone().set_text("hello")?;
+    assert_eq!(
+        next_notice(&mut events, Duration::from_millis(1500)).await,
+        Some(SyncEvent::CopyIgnored { app: None })
+    );
+    // Copied again in the same ignored app: reported again, still not sent.
+    clip_a.clone().set_text("hello")?;
+    assert_eq!(
+        next_notice(&mut events, Duration::from_millis(1500)).await,
+        Some(SyncEvent::CopyIgnored { app: None }),
+        "every ignored copy is reported"
+    );
+    assert_eq!(
+        clip_b.clone().get_text()?,
+        None,
+        "nothing from an ignored app"
+    );
+    // The same text copied in a permitted app is a new copy and goes out.
+    clip_a.set_ignored(false);
+    clip_a.clone().set_text("hello")?;
+    assert!(
+        wait_for(&mut clip_b.clone(), "hello").await,
+        "a permitted copy of the same text is not suppressed"
+    );
+    finish(tasks, node_a).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_suspect_stays_held_when_rewritten_without_the_suspect_signal() -> anyhow::Result<()> {
+    let clip_a = MemClipboard::default();
+    let clip_b = MemClipboard::default();
+    let (tasks, node_a, a_ctl, _b_ctl, mut events) = pair_events(
+        clip_a.clone(),
+        clip_b.clone(),
+        Control::default(),
+        Control::default(),
+        HELD_TTL,
+    )
+    .await?;
+
+    clip_a.set_suspect(true);
+    clip_a.clone().set_text(FAKE_PW)?;
+    assert_eq!(
+        next_notice(&mut events, Duration::from_millis(1500)).await,
+        Some(SyncEvent::SuspectHeld { app: None })
+    );
+    // A clipboard manager rewrites the same text outside a browser: the token
+    // moves and the suspect signal is gone. It must stay held.
+    clip_a.set_suspect(false);
+    clip_a.clone().set_text(FAKE_PW)?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        clip_b.clone().get_text()?,
+        None,
+        "a held suspect is not sent as normal text by a rewrite"
+    );
+    // The button still sends it.
+    a_ctl.send_modify(|c| c.request_send_held());
+    assert!(wait_for(&mut clip_b.clone(), FAKE_PW).await);
+    finish(tasks, node_a).await;
+    Ok(())
+}
+
+/// A clipboard that turns "ignored" after its text was read twice (the app in
+/// front changes during the short confirm pause of a flush).
+#[derive(Clone, Default)]
+struct BecomesIgnored {
+    mem: MemClipboard,
+    reads: Arc<AtomicUsize>,
+}
+
+impl Clipboard for BecomesIgnored {
+    fn get_text(&mut self) -> anyhow::Result<Option<String>> {
+        let text = self.mem.get_text()?;
+        if text.as_deref() == Some("mine") && self.reads.fetch_add(1, Ordering::SeqCst) + 1 >= 2 {
+            self.mem.set_ignored(true);
+        }
+        Ok(text)
+    }
+    fn set_text(&mut self, text: &str) -> anyhow::Result<()> {
+        self.mem.set_text(text)
+    }
+    fn change_token(&mut self) -> Option<u64> {
+        self.mem.change_token()
+    }
+    fn ignored(&mut self) -> bool {
+        self.mem.ignored()
+    }
+}
+
+#[tokio::test]
+async fn flush_sees_a_copy_that_became_ignored_during_the_pause() -> anyhow::Result<()> {
+    let clip_a = BecomesIgnored::default();
+    let clip_b = MemClipboard::default();
+    // A polls so slowly that only the flush (a peer clip arriving) looks.
+    let slow = SyncOptions {
+        poll: Duration::from_secs(30),
+        ..SyncOptions::default()
+    };
+    let fast = SyncOptions {
+        poll: Duration::from_millis(50),
+        ..SyncOptions::default()
+    };
+    let (a_ctl, a_rx) = tokio::sync::watch::channel(Control::default());
+    let (_b_ctl, b_rx) = tokio::sync::watch::channel(Control::default());
+    let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let node_b = Node::bind(false).await?;
+    let node_a = Node::bind(false).await?;
+    let addr = node_b.addr();
+    let clip_b_task = clip_b.clone();
+    let b_task = tokio::spawn(async move {
+        let pending = node_b.accept().await.expect("endpoint is open");
+        let (tx, rx) = pending.clip_channel().await?;
+        run_sync_live(clip_b_task, tx, rx, fast, b_rx).await
+    });
+    let (tx, rx) = node_a.connect_clip(addr).await?;
+    let clip_a_task = clip_a.clone();
+    let a_task = tokio::spawn(run_sync_events(
+        clip_a_task,
+        tx,
+        rx,
+        slow,
+        a_rx,
+        Some(events_tx),
+    ));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(a_ctl);
+
+    clip_a.mem.clone().set_text("mine")?;
+    clip_b.clone().set_text("peer")?; // arrives at A: flush looks at "mine"
+    assert_eq!(
+        next_notice(&mut events, Duration::from_millis(3000)).await,
+        Some(SyncEvent::CopyIgnored { app: None }),
+        "the copy that became ignored is reported, not dropped silently"
+    );
+    finish(vec![a_task, b_task], node_a).await;
+    Ok(())
+}

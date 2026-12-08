@@ -577,7 +577,10 @@ fn ignored_copy(text: &str, app: Option<String>, guard: &mut LoopGuard, out: &Ou
     if out.hold() {
         return; // paused: the loop reseeds on resume
     }
-    if guard.local_change(text) {
+    if guard.is_new(text) {
+        // Recorded like a sent copy: the same text copied again (token moved),
+        // in this app or in a permitted one, counts as a new copy.
+        guard.sent(text);
         out.report(SyncEvent::CopyIgnored { app });
     }
 }
@@ -599,7 +602,12 @@ async fn clean_copy<C: Clipboard>(
     }
     let app = clip.source_app();
     // An oversized clip is skipped by `send_now`, never held.
-    if text.len() > MAX_CLIP || !clip.suspect(text) {
+    // The text held right now stays a suspect even if a rewrite of the clipboard
+    // (a clipboard manager) changed what the source app looks like.
+    let held_now = held
+        .as_ref()
+        .is_some_and(|h| h.text == text && h.until > Instant::now());
+    if text.len() > MAX_CLIP || !(held_now || clip.suspect(text)) {
         out.report(SyncEvent::LocalCopy { app });
         return send_now(text, false, guard, out).await;
     }
@@ -689,6 +697,12 @@ async fn send_local_change<C: Clipboard>(
                 }
                 Seen::Sensitive(again) => {
                     sensitive_copy(&again, clip.source_app(), guard, out).await
+                }
+                // Became an ignored app's copy during the pause: recorded and
+                // reported, so the peer clip does not overwrite it unseen.
+                Seen::Ignored(again) => {
+                    ignored_copy(&again, clip.source_app(), guard, out);
+                    Ok(())
                 }
                 _ => Ok(()),
             }
