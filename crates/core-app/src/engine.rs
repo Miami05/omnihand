@@ -49,6 +49,21 @@ pub struct Status {
     pub devices: Vec<DeviceStatus>,
     /// Pause is on: nothing is sent or applied.
     pub paused: bool,
+    /// The pause ends by itself at this moment ([`EngineHandle::pause_for`]);
+    /// `None` when there is no pause or the user set it by hand.
+    pub pause_ends: Option<std::time::Instant>,
+    /// A copy that looks like a password is held back, waiting for the user to
+    /// send it as normal text ([`EngineHandle::send_held`]). Names the app
+    /// only: the text itself is never put in the status.
+    pub held_suspect: Option<HeldSuspect>,
+    /// Counts every copy held back as a suspect (copying the same text again
+    /// counts again), so the app can tell a new one from the one it knows.
+    pub suspects_held: u64,
+    /// Counts the copies skipped because they were made in an ignored app.
+    pub ignored_copies: u64,
+    /// The app the last local copy was made in (exe name or bundle id), if
+    /// known: what "Exclude this app" offers. Never text.
+    pub last_copy_app: Option<String>,
     /// "Also sync passwords" is on.
     pub passwords: bool,
     /// Apps whose copies are never sent ("Never sync copies from..."), as
@@ -59,6 +74,16 @@ pub struct Status {
     /// The pairing in progress or just finished.
     pub pairing: PairingState,
 }
+
+/// A held-back copy that looks like a password. Deliberately has no text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldSuspect {
+    /// The app it was copied in (exe name or bundle id), if known.
+    pub app: Option<String>,
+}
+
+/// How long "Pause 60 s" pauses.
+pub const SHORT_PAUSE: Duration = Duration::from_secs(60);
 
 /// Where the engine is in its life.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -213,6 +238,8 @@ enum Cmd {
     Host(oneshot::Sender<anyhow::Result<HostPairing>>),
     Join(JoinTarget, String, oneshot::Sender<anyhow::Result<Paired>>),
     CancelPairing,
+    /// Ends the timed pause of this generation after the given time.
+    PauseFor(u64, Duration),
     Addr(oneshot::Sender<EndpointAddr>),
     AddAddr(EndpointAddr),
 }
@@ -233,6 +260,27 @@ struct Shared {
     /// Serialises "save the ignore list, then apply it", so two edits at once
     /// cannot leave the running list different from the saved one.
     ignore_edit: Mutex<()>,
+    /// Counts every change of the pause (by hand, timed, or a timed one ending).
+    /// A timed pause ends only if nothing changed the pause since it began, so
+    /// it never ends one the user set by hand.
+    pause_gen: Mutex<u64>,
+}
+
+impl Shared {
+    /// Ends the timed pause of generation `gen_`, if nothing changed the pause
+    /// since (see [`Shared::pause_gen`]).
+    fn end_timed_pause(&self, gen_: u64) {
+        let mut current = self.pause_gen.lock().unwrap_or_else(|p| p.into_inner());
+        if *current != gen_ || self.status.borrow().pause_ends.is_none() {
+            return;
+        }
+        *current = current.wrapping_add(1);
+        self.ctl.send_modify(|c| c.set_paused(false));
+        self.status.send_modify(|s| {
+            s.paused = false;
+            s.pause_ends = None;
+        });
+    }
 }
 
 struct Inner {
@@ -326,6 +374,7 @@ where
         paired_rev,
         ignore: ignore.clone(),
         ignore_edit: Mutex::new(()),
+        pause_gen: Mutex::new(0),
     });
     let (cmd, cmd_rx) = mpsc::unbounded_channel();
     let (stop, stop_rx) = watch::channel(false);
@@ -395,8 +444,52 @@ impl EngineHandle {
     /// Pause on: nothing is sent or applied, in either direction; copies made
     /// meanwhile are not sent after resuming.
     pub fn pause(&self, on: bool) {
-        self.shared().ctl.send_modify(|c| c.set_paused(on));
-        self.shared().status.send_modify(|s| s.paused = on);
+        let shared = self.shared();
+        let mut gen_ = shared.pause_gen.lock().unwrap_or_else(|p| p.into_inner());
+        // By hand: ends any timed pause's claim on the pause.
+        *gen_ = gen_.wrapping_add(1);
+        shared.ctl.send_modify(|c| c.set_paused(on));
+        shared.status.send_modify(|s| {
+            s.paused = on;
+            s.pause_ends = None;
+        });
+    }
+
+    /// Pauses for `d` ("Pause 60 s", see [`SHORT_PAUSE`]), then resumes by
+    /// itself. Does nothing while a pause set by hand is on. Called again
+    /// during a timed pause, it starts the time over. If the user pauses or
+    /// resumes by hand meanwhile, the timer no longer does anything.
+    pub fn pause_for(&self, d: Duration) {
+        let shared = self.shared();
+        let mut gen_ = shared.pause_gen.lock().unwrap_or_else(|p| p.into_inner());
+        {
+            let s = shared.status.borrow();
+            if s.paused && s.pause_ends.is_none() {
+                return; // paused by hand: stays so
+            }
+        }
+        *gen_ = gen_.wrapping_add(1);
+        shared.ctl.send_modify(|c| c.set_paused(true));
+        shared.status.send_modify(|s| {
+            s.paused = true;
+            s.pause_ends = Some(std::time::Instant::now() + d);
+        });
+        if self.send(Cmd::PauseFor(*gen_, d)).is_err() {
+            // No engine to run the timer: do not leave the app paused forever.
+            *gen_ = gen_.wrapping_add(1);
+            shared.ctl.send_modify(|c| c.set_paused(false));
+            shared.status.send_modify(|s| {
+                s.paused = false;
+                s.pause_ends = None;
+            });
+        }
+    }
+
+    /// Sends the held-back copy that looks like a password, as normal text
+    /// (the user said "not a password"). The text held at that moment is sent,
+    /// never a newer clipboard; nothing is sent once it has expired.
+    pub fn send_held(&self) {
+        self.shared().ctl.send_modify(|c| c.request_send_held());
     }
 
     /// "Also sync passwords". The peer learns it at once; off clears a received
@@ -754,6 +847,13 @@ async fn commands(
                 let _ = reply.send(node.addr());
             }
             Cmd::AddAddr(addr) => node.add_addr(addr),
+            Cmd::PauseFor(gen_, d) => {
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(d).await;
+                    shared.end_timed_pause(gen_);
+                });
+            }
             Cmd::CancelPairing => {
                 pairing.cancel().await;
                 *host_inbox.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -833,6 +933,8 @@ async fn commands(
 
 /// Nobody is connected any more.
 fn clear_connected(s: &mut Status) {
+    // A held copy lives in the session, so it goes with it.
+    s.held_suspect = None;
     s.connected = None;
     s.connected_id = None;
     s.peer_passwords = None;
@@ -1197,11 +1299,16 @@ async fn report_events(
                 s.passwords_held_back = s.passwords_held_back.wrapping_add(1);
                 s.held_back_by = Some(peer.to_owned());
             }),
-            // Shown in the status from Task 5 on.
-            SyncEvent::SuspectHeld { .. }
-            | SyncEvent::HeldCleared
-            | SyncEvent::CopyIgnored { .. }
-            | SyncEvent::LocalCopy { .. } => {}
+            SyncEvent::SuspectHeld { app } => status.send_modify(|s| {
+                s.suspects_held = s.suspects_held.wrapping_add(1);
+                s.held_suspect = Some(HeldSuspect { app });
+            }),
+            SyncEvent::HeldCleared => status.send_modify(|s| s.held_suspect = None),
+            SyncEvent::CopyIgnored { app } => status.send_modify(|s| {
+                s.ignored_copies = s.ignored_copies.wrapping_add(1);
+                s.last_copy_app = app;
+            }),
+            SyncEvent::LocalCopy { app } => status.send_modify(|s| s.last_copy_app = app),
         }
     }
     std::future::pending().await

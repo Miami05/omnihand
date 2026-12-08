@@ -19,6 +19,8 @@ use tokio::sync::watch;
 struct TestClip {
     mem: MemClipboard,
     secret: Arc<Mutex<Option<String>>>,
+    /// The app the current copy "was made in".
+    app: Arc<Mutex<Option<String>>>,
 }
 
 impl Clipboard for TestClip {
@@ -31,6 +33,15 @@ impl Clipboard for TestClip {
     }
     fn is_sensitive(&mut self) -> bool {
         self.mem.is_sensitive()
+    }
+    fn ignored(&mut self) -> bool {
+        self.mem.ignored()
+    }
+    fn suspect(&mut self, text: &str) -> bool {
+        self.mem.suspect(text)
+    }
+    fn source_app(&self) -> Option<String> {
+        self.app.lock().unwrap().clone()
     }
     fn set_secret(&mut self, text: &str) -> anyhow::Result<()> {
         self.mem.set_secret(text)?;
@@ -933,5 +944,135 @@ async fn the_ignore_list_is_loaded_at_start() -> anyhow::Result<()> {
     let a = start_dev(dir, options("ignore-start"), TestClip::default())?;
     assert_eq!(a.handle.status().ignore_apps, vec!["code.exe".to_owned()]);
     stop(&[&a]);
+    Ok(())
+}
+
+/// 2f Task 5: "Pause 60 s" with a short time. (The engine runs on its own
+/// thread and runtime, so tokio's paused test clock cannot drive its timer.)
+#[tokio::test(flavor = "multi_thread")]
+async fn timed_pause_ends_by_itself() -> anyhow::Result<()> {
+    let mut a = dev("tpause-a")?;
+    a.handle.pause_for(Duration::from_millis(400));
+    let s = a.handle.status();
+    assert!(s.paused && s.pause_ends.is_some(), "paused, with an end");
+    assert!(
+        wait_status(&mut a, 5, |s| !s.paused && s.pause_ends.is_none()).await,
+        "resumes by itself"
+    );
+    // Pause really was on in the loop: a second timed pause works the same.
+    a.handle.pause_for(Duration::from_millis(200));
+    assert!(wait_status(&mut a, 5, |s| !s.paused).await);
+    stop(&[&a]);
+    Ok(())
+}
+
+/// Review focus 4: the timer never ends a pause the user set by hand, and never
+/// leaves the app paused forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn timed_pause_never_ends_a_manual_pause() -> anyhow::Result<()> {
+    let a = dev("tpause-manual")?;
+    // Manual pause first: the timed one does nothing.
+    a.handle.pause(true);
+    a.handle.pause_for(Duration::from_millis(300));
+    assert!(a.handle.status().pause_ends.is_none(), "stays manual");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(a.handle.status().paused, "still paused");
+    // Timed pause, then the user pauses by hand: it becomes a manual pause.
+    a.handle.pause(false);
+    a.handle.pause_for(Duration::from_millis(300));
+    a.handle.pause(true);
+    assert!(a.handle.status().pause_ends.is_none());
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(a.handle.status().paused, "the timer did not end it");
+    stop(&[&a]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_resume_during_timed_pause_stays_resumed() -> anyhow::Result<()> {
+    let a = dev("tpause-resume")?;
+    a.handle.pause_for(Duration::from_millis(600));
+    a.handle.pause(false);
+    assert!(!a.handle.status().paused);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    a.handle.pause(true); // by hand, while the old timer still runs
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(a.handle.status().paused, "the old timer must not resume it");
+    // And turning it off by hand is final, too.
+    a.handle.pause(false);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!a.handle.status().paused);
+    stop(&[&a]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn timed_pause_again_starts_the_time_over() -> anyhow::Result<()> {
+    let mut a = dev("tpause-again")?;
+    a.handle.pause_for(Duration::from_millis(700));
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    a.handle.pause_for(Duration::from_millis(700));
+    // The first timer ran out at 700 ms: it must not have ended the pause.
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert!(a.handle.status().paused, "the new time runs, not the old");
+    assert!(wait_status(&mut a, 5, |s| !s.paused).await);
+    stop(&[&a]);
+    Ok(())
+}
+
+/// A held suspect copy shows in the status by app only, "send held" sends it as
+/// normal text and clears it, and the text never appears in the status.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_suspect_and_last_app_show_in_status() -> anyhow::Result<()> {
+    const SECRET: &str = "k7#Qp!2xLm9vR";
+    let mut a = dev("held-a")?;
+    let mut b = dev("held-b")?;
+    pair(&a, &b).await?;
+    assert!(connected(&mut a, &mut b).await);
+    *a.clip.app.lock().unwrap() = Some("msedge.exe".to_owned());
+    a.clip.mem.set_suspect(true);
+    a.clip.copy(SECRET);
+    assert!(
+        wait_status(&mut a, 10, |s| s
+            .held_suspect
+            .as_ref()
+            .is_some_and(|h| h.app.as_deref() == Some("msedge.exe")))
+        .await,
+        "held, naming the app"
+    );
+    let s = a.handle.status();
+    assert_eq!(s.last_copy_app.as_deref(), Some("msedge.exe"));
+    assert_eq!(s.suspects_held, 1);
+    assert!(
+        !format!("{s:?}").contains(SECRET),
+        "the held text is never in the status"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_ne!(b.clip.text().as_deref(), Some(SECRET), "not sent");
+    // "Not a password, send it".
+    a.handle.send_held();
+    assert!(wait_clip(&b.clip, SECRET).await, "sent as normal text");
+    assert!(
+        wait_status(&mut a, 10, |s| s.held_suspect.is_none()).await,
+        "cleared once sent"
+    );
+    // Copying it again holds it again and counts again.
+    a.clip.copy("something else");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    a.clip.copy(SECRET);
+    assert!(wait_status(&mut a, 10, |s| s.suspects_held >= 3).await);
+    // An ignored app is counted and named, never sent.
+    a.clip.mem.set_suspect(false);
+    a.clip.mem.set_ignored(true);
+    *a.clip.app.lock().unwrap() = Some("code.exe".to_owned());
+    a.clip.copy("ignored copy");
+    assert!(
+        wait_status(&mut a, 10, |s| s.ignored_copies == 1
+            && s.last_copy_app.as_deref() == Some("code.exe"))
+        .await
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_ne!(b.clip.text().as_deref(), Some("ignored copy"));
+    stop(&[&a, &b]);
     Ok(())
 }
