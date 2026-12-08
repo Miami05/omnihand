@@ -60,6 +60,15 @@ fn parse_bundle_id(out: &str) -> Option<String> {
     })
 }
 
+/// The foreground app if it can be identified, otherwise the clipboard owner.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn first_app(
+    foreground: impl FnOnce() -> Option<FrontApp>,
+    owner: impl FnOnce() -> Option<FrontApp>,
+) -> Option<FrontApp> {
+    foreground().or_else(owner)
+}
+
 /// Remembers which app was in front when the clipboard last changed.
 #[derive(Default)]
 pub struct SourceTracker {
@@ -247,24 +256,25 @@ mod imp {
     /// title is read only for browsers, with plain `GetWindowTextW` (no UI Automation).
     #[allow(clippy::result_unit_err)] // keeps the same signature as macOS
     pub fn frontmost_app() -> Result<Option<super::FrontApp>, ()> {
-        // SAFETY: plain queries; every handle opened is closed in `exe_of_window`.
-        let hwnd = unsafe {
-            let fg = GetForegroundWindow();
-            if fg.is_null() {
-                GetClipboardOwner()
-            } else {
-                fg
-            }
-        };
+        // The foreground window wins; the clipboard owner only if that cannot be
+        // identified (null window, or a process we may not open).
+        // SAFETY: plain queries, no pointers involved.
+        let found = super::first_app(
+            || identify(unsafe { GetForegroundWindow() }),
+            || identify(unsafe { GetClipboardOwner() }),
+        );
+        Ok(found)
+    }
+
+    /// The app behind a window, with its title when it is a browser.
+    fn identify(hwnd: HWND) -> Option<super::FrontApp> {
         if hwnd.is_null() {
-            return Ok(None);
+            return None;
         }
-        let Some(path) = exe_path_of_window(hwnd) else {
-            return Ok(None);
-        };
+        let path = exe_path_of_window(hwnd)?;
         let id = super::exe_name(&path);
         let title = classify::is_browser(&id).then(|| window_title(hwnd));
-        Ok(Some(super::FrontApp { id, title }))
+        Some(super::FrontApp { id, title })
     }
 
     fn exe_path_of_window(hwnd: HWND) -> Option<String> {
@@ -410,6 +420,22 @@ mod tests {
         let mut t = SourceTracker::default();
         assert!(!t.update(Some(1), || Ok(None)));
         assert!(t.update(Some(2), || Err(())));
+    }
+
+    #[test]
+    fn owner_is_used_when_the_foreground_app_cannot_be_identified() {
+        let app = |id: &str| FrontApp {
+            id: id.into(),
+            title: None,
+        };
+        let owner_only = first_app(|| None, || Some(app("keepassxc.exe")));
+        assert_eq!(owner_only, Some(app("keepassxc.exe")));
+        let both = first_app(
+            || Some(app("code.exe")),
+            || panic!("must not ask the owner"),
+        );
+        assert_eq!(both, Some(app("code.exe")));
+        assert_eq!(first_app(|| None, || None), None);
     }
 
     #[test]

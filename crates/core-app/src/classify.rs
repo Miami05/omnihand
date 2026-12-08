@@ -21,7 +21,10 @@ const PASSWORD_APPS: &[&str] = &[
     "com.agilebits.onepassword7",
     "in.sinew.Enpass-Desktop",
     "me.proton.pass.electron",
-    "com.maxmilian.strongbox",
+    "com.markmcguill.strongbox",
+    "com.markmcguill.strongbox.pro",
+    "com.markmcguill.strongbox.mac",
+    "com.markmcguill.strongbox.mac.pro",
 ];
 
 /// Web browsers: lower-case Windows exe names and macOS bundle ids.
@@ -119,7 +122,7 @@ fn known_token(tok: &str) -> bool {
 }
 
 fn is_token_separator(c: char) -> bool {
-    c.is_whitespace() || "=:\"',;()<>".contains(c)
+    c.is_whitespace() || "=:\"',;()<>[]{}`|*".contains(c)
 }
 
 /// True if the text holds a well-known secret-key format (GitHub, GitLab, OpenAI
@@ -133,6 +136,8 @@ pub fn known_key(text: &str) -> bool {
         return true;
     }
     t.split(is_token_separator)
+        // A key at the end of a sentence: `ghp_...` followed by `.`, `!` or `?`.
+        .map(|s| s.trim_end_matches(['.', '!', '?']))
         .filter(|s| !s.is_empty())
         .any(known_token)
 }
@@ -217,8 +222,12 @@ fn entropy_bits_per_char(t: &str) -> f64 {
 
 /// True if a single-token text looks like a generated password. No app logic:
 /// callers apply this only to copies made in a browser.
-pub fn looks_like_password(text: &str) -> bool {
-    let t = text.trim();
+pub fn looks_like_password(t: &str) -> bool {
+    // Whitespace or a line break anywhere (also around the text) means it is not a
+    // single generated token: spec 5.5 allow list.
+    if t.chars().any(char::is_whitespace) {
+        return false;
+    }
     if t.is_empty() || on_allow_list(t) {
         return false;
     }
@@ -360,6 +369,48 @@ mod tests {
             "GITHUB_TOKEN=ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         ));
         assert!(!known_key("the ghp_ prefix marks GitHub tokens"));
+    }
+
+    #[test]
+    fn known_keys_wrapped_in_markup_or_punctuation() {
+        let k = "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        for text in [
+            format!("`{k}`"),
+            format!("[{k}]"),
+            format!("{{{k}}}"),
+            format!("Use {k}."),
+            format!("token: {k}!"),
+            format!("*{k}*"),
+        ] {
+            assert!(known_key(&text), "{text}");
+        }
+        assert!(!known_key("ghp_ is the prefix."));
+    }
+
+    #[test]
+    fn strongbox_bundle_ids() {
+        for id in [
+            "com.markmcguill.strongbox",
+            "com.markmcguill.strongbox.pro",
+            "com.markmcguill.strongbox.mac.pro",
+        ] {
+            assert!(is_password_app(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn text_with_surrounding_whitespace_is_normal() {
+        for t in [
+            " k7#Qp!2xLm9vR
+",
+            "Content-Type:
+
+",
+            "	Test-Pass-123!",
+        ] {
+            assert!(!is_suspect(t, true), "{t:?}");
+        }
+        assert!(is_suspect("k7#Qp!2xLm9vR", true));
     }
 
     #[test]
