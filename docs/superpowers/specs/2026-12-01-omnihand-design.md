@@ -209,6 +209,39 @@ user's own devices.
 - **ChatGPT / Claude / Gemini** stay available through Shortcuts (§6.3) for
   harder questions.
 
+**Automatic model choice (owner, 2026-12-08).** When the user switches AI on,
+omnihand checks the device itself and picks the model; the user never has to
+know model sizes.
+
+- **What is read:** total memory, graphics card and its memory (Windows,
+  Linux), Apple silicon unified memory (Mac), device memory (iPhone), and free
+  disk space. Laptops on battery get a warning before heavy use.
+- **Starting tiers** (4-bit models; checked again when built, models change):
+
+| Device | Memory | Model |
+|---|---|---|
+| iPhone | 6 GB | ask a computer (or a tiny 1B model) |
+| iPhone | 8 GB (15 Pro, 16) | 3B |
+| iPhone | 12 GB | 3–4B |
+| Mac (Apple silicon) | 8 GB | 3–4B |
+| Mac (Apple silicon) | 16 GB | 7–8B |
+| Mac (Apple silicon) | 24–32 GB | 14B |
+| Mac (Apple silicon) | 64 GB+ | 30B+ |
+| Windows / Linux | GPU 8 GB | 7–8B |
+| Windows / Linux | GPU 12 GB | 14B |
+| Windows / Linux | GPU 24 GB | 30B |
+| Windows / Linux | no usable GPU | small model on the CPU, or ask a stronger device |
+
+- **Speed test:** after the download, a short test measures the real speed;
+  if it is too slow to feel like a chat, omnihand steps down one tier.
+- **Use my strongest device:** a device that is too weak (or has no space)
+  sends its questions to the strongest paired device that has AI on, over
+  the end-to-end encrypted link. Only the user's own paired devices, never
+  someone else's.
+- **Disk check first:** nothing is downloaded when there is not enough space;
+  omnihand says how much is needed.
+- **User override:** a bigger or smaller model, or "always ask my <device>".
+
 ## 7. Repo layout (Phase 0)
 
 ```
