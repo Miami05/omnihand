@@ -1,6 +1,6 @@
 # 2f — Password detection beyond markers: Design
 
-**Owner:** Miami05 · **Date:** 2026-12-08 · **Status:** draft for owner approval
+**Owner:** Miami05 · **Date:** 2026-12-08 · **Status:** approved by owner 2026-12-08; in progress (docs written, owner live checks open)
 **Roadmap:** spec `2026-12-01-omnihand-design.md` §6.1 (2f). Builds on 2b (markers),
 2b.1 (macOS password apps), 2e (optional password sync, receiver marks + 30 s wipe),
 2d.3 (tray "Password not sent" notice).
