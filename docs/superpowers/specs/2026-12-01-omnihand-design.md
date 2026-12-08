@@ -1,7 +1,7 @@
 # omnihand — Design
 
 *Formerly "clipmesh"; renamed to omnihand in v0.1.1 (2026-12-07).*
-**Owner:** Miami05 (solo) · **Date:** 2026-12-01 · **Status:** approved; Phase 2 built, v0.1.1 alpha released (2026-12-07); roadmap additions 2026-12-08 (§6.1–6.3)
+**Owner:** Miami05 (solo) · **Date:** 2026-12-01 · **Status:** approved; Phase 2 built, v0.1.1 alpha released (2026-12-07); roadmap additions 2026-12-08 (§6.1–6.4)
 
 ## 1. Intent — why this exists
 
@@ -29,9 +29,12 @@ then other people use it.
 - Fully open source; works with zero accounts and zero cloud by default.
 
 **Non-goals (for now)**
-- Local AI / Smart Paste (not in scope; also excluded by NLnet Restack).
-- An own voice assistant or a Siri replacement. omnihand only offers small
-  actions that Siri, Shortcuts and other assistants can call (§6.3).
+- AI in the core. The core (sync, pairing, crypto, files) stays AI-free, also
+  because NLnet Restack excludes AI. AI is only an optional add-on, off by
+  default (§6.4).
+- A Siri replacement on the Side Button (Apple allows that only in Japan).
+  omnihand offers actions that the Action Button, Back Tap, Shortcuts and
+  Siri can call (§6.3), and an optional AI add-on (§6.4).
 
 *Shared mouse/keyboard was a non-goal here until 2026-12-04; it is now on the
 roadmap (§6.2).*
@@ -104,11 +107,12 @@ Android `EXTRA_IS_SENSITIVE`, Linux `x-kde-passwordManagerHint`.
 | 8 | Linux (Wayland via wl-clipboard-rs + GNOME extension, X11) | Linux joins the mesh | 4–6 wk |
 | 9 | Screen mirroring (desktop↔desktop, Android→PC, iPhone→PC) | phone screen visible on PC | 6–10 wk |
 | 10 | Tablet as extra screen (virtual display driver on Windows, macOS virtual display) | iPad/Android tablet extends the PC desktop | 8–12 wk |
+| 3+ | Bring your own AI: optional add-on, open model on the user's own computer, reachable from the iPhone (§6.4) | Action Button → own Mac answers → answer on iPhone and PC clipboard | 3–4 wk |
 | 11 | Automatic iPhone sync via Apple's EU DMA API | EU iPhone syncs with no tap | when Apple ships (≈ late 2027–2028) |
 
 Phases 0–3 ≈ 5–6 months at ~10 h/week (rough estimate).
 
-**Agreed order (owner, 2026-12-04):** 2f → 2g → 2h → Phase 3 → 4 → 5.
+**Agreed order (owner, 2026-12-04):** 2f → 2g → 2h → Phase 3 → (3+ own AI) → 4 → 5.
 
 ### 6.1 v0.1.x follow-ups (owner, 2026-12-04)
 
@@ -137,9 +141,10 @@ Phases 0–3 ≈ 5–6 months at ~10 h/week (rough estimate).
 ### 6.3 Siri, Shortcuts and AI assistants (owner, 2026-12-08)
 
 Why it fits: on the iPhone, sending always needs one action (§3), and voice
-assistants are now where people start such actions. omnihand does not build an
-assistant of its own (§2); it offers a few **App Intents** that every trigger
-can call.
+assistants are now where people start such actions. omnihand does not replace
+Siri (§2); it offers a few **App Intents** that every trigger can call. Siri is
+never required: the Action Button, Back Tap and Lock Screen reach the same
+actions.
 
 **Phase 3 intents:**
 - **Send clipboard** to a paired device (default: the last one used).
@@ -151,11 +156,11 @@ can call.
 the Shortcuts app, the Action Button, Back Tap (Settings → Accessibility →
 Touch), a Control Center / Lock Screen control, and widgets.
 
-**"Send a clip to your AI":** no AI code in omnihand. Shortcuts already chains
+**"Send a clip to your AI":** without any AI in omnihand, Shortcuts already chains
 intents: *Get latest clip* → *Ask ChatGPT* / *Ask Claude* / Gemini → *Send
 text* back to the PC. A copy on the PC can then be answered on the iPhone,
 and the answer comes back to the PC clipboard. We document ready-made
-shortcuts instead of building AI features.
+shortcuts for this. omnihand's own optional AI is §6.4.
 
 **Design rules from the state of Siri in late 2026** (owner's research; Apple
 details change often, so check them again when Phase 3 starts):
@@ -176,6 +181,33 @@ details change often, so check them again when Phase 3 starts):
 - **Password rule stays:** an intent never sends a clip that iOS or a
   password manager marks as sensitive unless *Also sync passwords* is on on
   both devices.
+
+### 6.4 Bring your own AI (owner, 2026-12-08)
+
+An optional AI add-on: off by default, outside the core, the same for every
+user, and with **no server run by the project**. Each user's AI runs on that
+user's own devices.
+
+- **Model:** an open-weight model (e.g. Qwen, Llama, Gemma or Mistral class),
+  downloaded once when the user switches AI on, then used offline. Runtime:
+  llama.cpp, or MLX on Apple silicon (Ollama / LM Studio can be used as
+  existing backends).
+- **On a computer:** runs locally. Reference machine: the owner's **M3 Mac,
+  16 GB** → 7–8B models at 4-bit (~5 GB), roughly 20–30 tokens/s. 8 GB
+  machines get a 3–4B model.
+- **On the iPhone:** two modes. (1) Ask your own computer: the question goes
+  over omnihand's end-to-end encrypted link to the user's computer, which
+  answers; this works away from home through the relay, and the computer must
+  be awake. (2) A small on-device model (1–3B) for short jobs, offline.
+- **Triggers:** the Phase 3 App Intents (§6.3), e.g. a new *Ask AI about this
+  clip* intent on the Action Button: PC clip → own model → answer on the
+  iPhone and copied to the PC clipboard. No Siri needed.
+- **Rules:** never a shared server, and never one user's AI serving other
+  users (privacy, cost, liability). Text never leaves the user's devices.
+  Passwords and other sensitive clips are never given to the AI. Model
+  licences are checked before a model is offered.
+- **ChatGPT / Claude / Gemini** stay available through Shortcuts (§6.3) for
+  harder questions.
 
 ## 7. Repo layout (Phase 0)
 
