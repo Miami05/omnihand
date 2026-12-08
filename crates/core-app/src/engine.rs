@@ -238,8 +238,9 @@ enum Cmd {
     Host(oneshot::Sender<anyhow::Result<HostPairing>>),
     Join(JoinTarget, String, oneshot::Sender<anyhow::Result<Paired>>),
     CancelPairing,
-    /// Ends the timed pause of this generation after the given time.
-    PauseFor(u64, Duration),
+    /// Ends the timed pause of this generation at the given moment (the one
+    /// the status shows, so a late-running engine does not stretch it).
+    PauseFor(u64, std::time::Instant),
     Addr(oneshot::Sender<EndpointAddr>),
     AddAddr(EndpointAddr),
 }
@@ -470,11 +471,12 @@ impl EngineHandle {
         }
         *gen_ = gen_.wrapping_add(1);
         shared.ctl.send_modify(|c| c.set_paused(true));
+        let ends = std::time::Instant::now() + d;
         shared.status.send_modify(|s| {
             s.paused = true;
-            s.pause_ends = Some(std::time::Instant::now() + d);
+            s.pause_ends = Some(ends);
         });
-        if self.send(Cmd::PauseFor(*gen_, d)).is_err() {
+        if self.send(Cmd::PauseFor(*gen_, ends)).is_err() {
             // No engine to run the timer: do not leave the app paused forever.
             *gen_ = gen_.wrapping_add(1);
             shared.ctl.send_modify(|c| c.set_paused(false));
@@ -847,10 +849,10 @@ async fn commands(
                 let _ = reply.send(node.addr());
             }
             Cmd::AddAddr(addr) => node.add_addr(addr),
-            Cmd::PauseFor(gen_, d) => {
+            Cmd::PauseFor(gen_, ends) => {
                 let shared = shared.clone();
                 tokio::spawn(async move {
-                    tokio::time::sleep(d).await;
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(ends)).await;
                     shared.end_timed_pause(gen_);
                 });
             }

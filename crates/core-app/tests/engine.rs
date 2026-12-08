@@ -966,6 +966,40 @@ async fn timed_pause_ends_by_itself() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The pause ends at the moment the status advertises, even when the engine is
+/// slow to start (here: its clipboard opens late), not a full time after that.
+#[tokio::test(flavor = "multi_thread")]
+async fn timed_pause_ends_at_the_published_deadline() -> anyhow::Result<()> {
+    let dir = fresh_dir("tpause-late");
+    let clip = TestClip::default();
+    let c = clip.clone();
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let (handle, _status) = engine::start_with(dir.clone(), options("tpause-late"), move || {
+        let _ = gate.recv(); // the engine is stuck here until released
+        Ok(c)
+    })?;
+    handle.pause_for(Duration::from_millis(1000));
+    assert!(handle.status().paused && handle.status().pause_ends.is_some());
+    // The deadline passes while the engine is still starting.
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert!(handle.status().paused, "nothing can end it yet");
+    release.send(()).unwrap();
+    // Once the engine runs it must end the pause at once, not start another
+    // full second (the old behaviour).
+    let mut ended = false;
+    for _ in 0..25 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if !handle.status().paused {
+            ended = true;
+            break;
+        }
+    }
+    assert!(ended, "ended at its deadline, not a full time later");
+    handle.shutdown(Duration::from_secs(10))?;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 /// Review focus 4: the timer never ends a pause the user set by hand, and never
 /// leaves the app paused forever.
 #[tokio::test(flavor = "multi_thread")]
