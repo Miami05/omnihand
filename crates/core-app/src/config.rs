@@ -369,11 +369,37 @@ pub fn lock(dir: &Path) -> anyhow::Result<Lock> {
     }
 }
 
-/// Per-device settings (the tray app's checkboxes).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Per-device settings (the tray app's checkboxes and the ignore list).
+///
+/// File `settings.txt`: `passwords=on|off`, then one `ignore=<app id>` line per
+/// app the user never wants copies from (Windows exe name or macOS bundle id).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
     /// "Also sync passwords".
     pub passwords: bool,
+    /// Apps whose copies are never sent ("Never sync copies from...").
+    pub ignore_apps: Vec<String>,
+}
+
+/// Cleans a list of app ids: trimmed, empty ids and ids with a control
+/// character (a line break would forge a settings line) dropped, duplicates
+/// (case-insensitive) dropped, first spelling and order kept.
+pub fn clean_app_ids<I, S>(ids: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out: Vec<String> = Vec::new();
+    for id in ids {
+        let id = id.as_ref().trim();
+        if id.is_empty() || id.chars().any(char::is_control) {
+            continue;
+        }
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(id)) {
+            out.push(id.to_owned());
+        }
+    }
+    out
 }
 
 impl Settings {
@@ -392,18 +418,48 @@ impl Settings {
 
     fn parse(text: &str) -> Self {
         let mut s = Self::default();
+        let mut ignore: Vec<&str> = Vec::new();
         for line in text.lines() {
-            if let Some(v) = line.trim().strip_prefix("passwords=") {
+            let line = line.trim();
+            if let Some(v) = line.strip_prefix("passwords=") {
                 s.passwords = v.trim() == "on";
+            } else if let Some(v) = line.strip_prefix("ignore=") {
+                ignore.push(v);
             }
         }
+        s.ignore_apps = clean_app_ids(ignore);
         s
+    }
+
+    fn render(&self) -> String {
+        let on = if self.passwords { "on" } else { "off" };
+        let mut out = format!(
+            "passwords={on}
+"
+        );
+        for id in clean_app_ids(&self.ignore_apps) {
+            out.push_str(&format!(
+                "ignore={id}
+"
+            ));
+        }
+        out
     }
 
     /// Writes the settings (owner-only file).
     pub fn save(&self, dir: &Path) -> anyhow::Result<()> {
-        let on = if self.passwords { "on" } else { "off" };
-        write_private(&dir.join(Self::FILE), &format!("passwords={on}\n"))
+        write_private(&dir.join(Self::FILE), &self.render())
+    }
+
+    /// Loads, changes and saves the settings as one step (under the files
+    /// lock), so a change of one setting never undoes another one made at the
+    /// same moment. Not saved if the file cannot be read.
+    pub fn update<T>(dir: &Path, change: impl FnOnce(&mut Self) -> T) -> anyhow::Result<T> {
+        let _guard = files_lock(dir)?;
+        let mut settings = Self::load(dir)?;
+        let out = change(&mut settings);
+        settings.save(dir)?;
+        Ok(out)
     }
 }
 
@@ -431,9 +487,67 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("omnihand-set-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         assert_eq!(Settings::load(&dir).unwrap(), Settings::default());
-        Settings { passwords: true }.save(&dir).unwrap();
+        Settings {
+            passwords: true,
+            ..Settings::default()
+        }
+        .save(&dir)
+        .unwrap();
         assert!(Settings::load(&dir).unwrap().passwords);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Both settings live in one file: saving one must not lose the other.
+    #[test]
+    fn settings_round_trip_keeps_both() {
+        let dir = std::env::temp_dir().join(format!("omnihand-set2-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let both = Settings {
+            passwords: true,
+            ignore_apps: vec!["notepad++.exe".into(), "com.example.App".into()],
+        };
+        both.save(&dir).unwrap();
+        assert_eq!(Settings::load(&dir).unwrap(), both);
+        // A passwords change keeps the list ...
+        Settings::update(&dir, |s| s.passwords = false).unwrap();
+        let after = Settings::load(&dir).unwrap();
+        assert!(!after.passwords);
+        assert_eq!(after.ignore_apps, both.ignore_apps);
+        // ... and a list change keeps passwords.
+        Settings::update(&dir, |s| s.passwords = true).unwrap();
+        Settings::update(&dir, |s| s.ignore_apps.push("code.exe".into())).unwrap();
+        let after = Settings::load(&dir).unwrap();
+        assert!(after.passwords);
+        assert_eq!(after.ignore_apps.len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ignore_lines_are_cleaned() {
+        let s = Settings::parse(
+            "ignore= Notepad++.exe 
+ignore=notepad++.exe
+ignore=
+",
+        );
+        assert_eq!(s.ignore_apps, vec!["Notepad++.exe".to_owned()]);
+        assert!(!s.passwords);
+        // An id with a line break cannot forge a settings line when saved.
+        let forged = Settings {
+            passwords: false,
+            ignore_apps: vec![
+                "a.exe
+passwords=on"
+                    .into(),
+                String::new(),
+                "b.exe".into(),
+            ],
+        };
+        assert_eq!(
+            Settings::parse(&forged.render()).ignore_apps,
+            vec!["b.exe".to_owned()]
+        );
+        assert!(!Settings::parse(&forged.render()).passwords);
     }
 
     fn id(n: u8) -> EndpointId {

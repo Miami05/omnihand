@@ -20,7 +20,7 @@ use core_net::{Accepted, CLIP_ALPN, ClipRx, ClipTx, Node, PAIR_ALPN, Paired};
 use iroh::{EndpointAddr, EndpointId};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::clipboard::SystemClipboard;
+use crate::clipboard::{IgnoreList, SystemClipboard};
 use crate::pair::{self, JoinTarget};
 use crate::{config, printable};
 
@@ -51,6 +51,9 @@ pub struct Status {
     pub paused: bool,
     /// "Also sync passwords" is on.
     pub passwords: bool,
+    /// Apps whose copies are never sent ("Never sync copies from..."), as
+    /// saved in the settings. App ids only.
+    pub ignore_apps: Vec<String>,
     /// Where the engine is in its life.
     pub phase: Phase,
     /// The pairing in progress or just finished.
@@ -225,6 +228,11 @@ struct Shared {
     /// Where every pairing of this engine is stored (one store, so a late
     /// rollback of a cancelled attempt cannot undo a newer one).
     store: Arc<pair::FileStore>,
+    /// The ignore list the clipboard reads (see [`SystemClipboard::open_with`]).
+    ignore: IgnoreList,
+    /// Serialises "save the ignore list, then apply it", so two edits at once
+    /// cannot leave the running list different from the saved one.
+    ignore_edit: Mutex<()>,
 }
 
 struct Inner {
@@ -248,7 +256,7 @@ pub fn start(
     dir: PathBuf,
     opts: Options,
 ) -> anyhow::Result<(EngineHandle, watch::Receiver<Status>)> {
-    start_with(dir, opts, SystemClipboard::open)
+    start_inner(dir, opts, SystemClipboard::open_with)
 }
 
 /// Like [`start`], with any clipboard (`open` runs on the engine thread).
@@ -261,17 +269,39 @@ where
     C: EngineClipboard + 'static,
     F: FnOnce() -> anyhow::Result<C> + Send + 'static,
 {
+    start_inner(dir, opts, move |_ignore| open())
+}
+
+/// [`start_with`], where `open` also gets the ignore list the engine keeps
+/// up to date.
+fn start_inner<C, F>(
+    dir: PathBuf,
+    opts: Options,
+    open: F,
+) -> anyhow::Result<(EngineHandle, watch::Receiver<Status>)>
+where
+    C: EngineClipboard + 'static,
+    F: FnOnce(IgnoreList) -> anyhow::Result<C> + Send + 'static,
+{
     let lock = config::lock(&dir)?;
     // Pairings a crashed run left unconfirmed: never trusted, dropped now
     // (only the engine holding the lock has pairings in flight).
     if let Err(e) = pair::FileStore::drop_stale(&dir) {
         eprintln!("{e:#}");
     }
+    // Pairing only (`clipd pair`) never touches the clipboard, so a damaged
+    // settings file must not stop it.
+    let settings = if opts.sync || opts.passwords.is_none() {
+        config::Settings::load(&dir)?
+    } else {
+        config::Settings::default()
+    };
     let passwords = !opts.passwords_off
         && match opts.passwords {
             Some(on) => on,
-            None => config::Settings::load(&dir)?.passwords,
+            None => settings.passwords,
         };
+    let ignore: IgnoreList = Arc::new(std::sync::RwLock::new(settings.ignore_apps.clone()));
     // Pause and passwords hold from the first moment, before the engine runs.
     let mut control = Control {
         passwords,
@@ -281,6 +311,7 @@ where
     let (ctl, _) = watch::channel(control);
     let (status, status_rx) = watch::channel(Status {
         passwords,
+        ignore_apps: settings.ignore_apps,
         paused: opts.paused,
         ..Status::default()
     });
@@ -293,6 +324,8 @@ where
         status,
         store,
         paired_rev,
+        ignore: ignore.clone(),
+        ignore_edit: Mutex::new(()),
     });
     let (cmd, cmd_rx) = mpsc::unbounded_channel();
     let (stop, stop_rx) = watch::channel(false);
@@ -307,7 +340,7 @@ where
                 .build()
             {
                 Ok(rt) => {
-                    let r = rt.block_on(run(&engine_shared, open, cmd_rx, stop_rx));
+                    let r = rt.block_on(run(&engine_shared, move || open(ignore), cmd_rx, stop_rx));
                     rt.shutdown_timeout(Duration::from_secs(1));
                     r
                 }
@@ -383,20 +416,53 @@ impl EngineHandle {
             apply();
         }
         if self.shared().opts.passwords.is_none() {
-            config::Settings { passwords: on }
-                .save(&self.shared().dir)
-                .map_err(|e| {
-                    e.context(if on {
-                        "passwords stay off: the setting could not be saved"
-                    } else {
-                        "passwords are off now, but the setting could not be saved \
+            config::Settings::update(&self.shared().dir, |s| s.passwords = on).map_err(|e| {
+                e.context(if on {
+                    "passwords stay off: the setting could not be saved"
+                } else {
+                    "passwords are off now, but the setting could not be saved \
                          (the next start may turn them on again)"
-                    })
-                })?;
+                })
+            })?;
         }
         if on {
             apply();
         }
+        Ok(())
+    }
+
+    /// Replaces the ignore list ("Never sync copies from..."): copies made in
+    /// these apps (exe names / bundle ids) are never sent. Ids are cleaned
+    /// (trimmed, de-duplicated without regard to case; empty ones and ones with
+    /// a line break dropped). Saved first, then applied: if saving fails the
+    /// running list is unchanged. Keeps the "Also sync passwords" setting.
+    pub fn set_ignore_apps(&self, apps: Vec<String>) -> anyhow::Result<()> {
+        let apps = config::clean_app_ids(apps);
+        self.edit_ignore(|list| *list = apps)
+    }
+
+    /// Adds one app to the ignore list ("Exclude this app"). Saved first, then
+    /// applied. Does nothing if it is in the list already.
+    pub fn exclude_app(&self, id: &str) -> anyhow::Result<()> {
+        let id = id.to_owned();
+        self.edit_ignore(|list| {
+            list.push(id);
+            *list = config::clean_app_ids(&*list);
+        })
+    }
+
+    /// Changes the saved ignore list, then the running one and the status.
+    fn edit_ignore(&self, change: impl FnOnce(&mut Vec<String>)) -> anyhow::Result<()> {
+        let shared = self.shared();
+        let _edit = shared.ignore_edit.lock().unwrap_or_else(|p| p.into_inner());
+        let list = config::Settings::update(&shared.dir, |s| {
+            change(&mut s.ignore_apps);
+            s.ignore_apps = config::clean_app_ids(&s.ignore_apps);
+            s.ignore_apps.clone()
+        })
+        .map_err(|e| e.context("the ignore list could not be saved"))?;
+        *shared.ignore.write().unwrap_or_else(|p| p.into_inner()) = list.clone();
+        shared.status.send_modify(|s| s.ignore_apps = list);
         Ok(())
     }
 

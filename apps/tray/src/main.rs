@@ -159,8 +159,7 @@ impl AppState {
                 // Remembered for the next start, and saved so an app restart
                 // keeps it off too.
                 *lock(&self.passwords) = Some(false);
-                let r = config::Settings { passwords: false }
-                    .save(&self.dir)
+                let r = config::Settings::update(&self.dir, |s| s.passwords = false)
                     .map_err(|e| {
                         e.context(
                             "passwords are off now, but the setting could not be saved                              (the next start may turn them on again)",
@@ -706,7 +705,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let settings = dir.join("settings.txt");
-        config::Settings { passwords: true }.save(&dir).unwrap();
+        config::Settings {
+            passwords: true,
+            ..Default::default()
+        }
+        .save(&dir)
+        .unwrap();
         let state = AppState::new(dir.clone());
         let (started, _rx) = state.start(test_options());
         assert!(matches!(started, Started::Yes));
@@ -728,7 +732,12 @@ mod tests {
             .life
             .stop(false, |h| h.shutdown(Duration::from_secs(10)).unwrap());
         std::fs::remove_dir_all(&settings).unwrap();
-        config::Settings { passwords: true }.save(&dir).unwrap();
+        config::Settings {
+            passwords: true,
+            ..Default::default()
+        }
+        .save(&dir)
+        .unwrap();
         *lock(&state.paused) = true;
         let (started, _rx) = state.start(test_options());
         assert!(matches!(started, Started::Yes));
@@ -750,7 +759,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("omnihand-tray-life-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        config::Settings { passwords: true }.save(&dir).unwrap();
+        config::Settings {
+            passwords: true,
+            ..Default::default()
+        }
+        .save(&dir)
+        .unwrap();
         let state = std::sync::Arc::new(AppState::new(dir.clone()));
         assert!(matches!(state.start(test_options()).0, Started::Yes));
         state.toggle_pause();

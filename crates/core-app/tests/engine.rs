@@ -683,7 +683,11 @@ async fn passwords_off_when_save_fails() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn restart_keeps_live_pause_and_passwords_off() -> anyhow::Result<()> {
     let dir = fresh_dir("restart-live");
-    config::Settings { passwords: true }.save(&dir)?;
+    config::Settings {
+        passwords: true,
+        ..Default::default()
+    }
+    .save(&dir)?;
     let first = start_dev(dir.clone(), options("restart-live"), TestClip::default())?;
     assert!(first.handle.status().passwords, "on from the file");
     break_settings(&dir);
@@ -691,7 +695,11 @@ async fn restart_keeps_live_pause_and_passwords_off() -> anyhow::Result<()> {
     first.handle.stop().await.map_err(anyhow::Error::msg)?;
     // The file still says on.
     std::fs::remove_dir_all(dir.join("settings.txt"))?;
-    config::Settings { passwords: true }.save(&dir)?;
+    config::Settings {
+        passwords: true,
+        ..Default::default()
+    }
+    .save(&dir)?;
     let opts = Options {
         paused: true,
         passwords_off: true,
@@ -869,5 +877,61 @@ async fn a_session_ended_by_a_repair_comes_back_after_cancel() -> anyhow::Result
     assert!(connected(&mut d, &mut l).await);
     drop(code);
     stop(&[&d, &l]);
+    Ok(())
+}
+
+/// 2f: "Exclude this app" is saved, shown in the status, and survives a change
+/// of "Also sync passwords" (both live in settings.txt).
+#[tokio::test(flavor = "multi_thread")]
+async fn exclude_app_is_saved_and_shown() -> anyhow::Result<()> {
+    let a = dev("exclude-a")?;
+    assert!(a.handle.status().ignore_apps.is_empty());
+    a.handle.exclude_app("code.exe")?;
+    assert_eq!(a.handle.status().ignore_apps, vec!["code.exe".to_owned()]);
+    assert_eq!(
+        config::Settings::load(&a.dir)?.ignore_apps,
+        vec!["code.exe".to_owned()]
+    );
+    // Twice (any case) is still once.
+    a.handle.exclude_app("CODE.exe")?;
+    assert_eq!(a.handle.status().ignore_apps.len(), 1);
+    a.handle.set_passwords(true)?;
+    let saved = config::Settings::load(&a.dir)?;
+    assert!(saved.passwords, "passwords saved");
+    assert_eq!(saved.ignore_apps, vec!["code.exe".to_owned()], "list kept");
+    assert_eq!(a.handle.status().ignore_apps, vec!["code.exe".to_owned()]);
+    // Replacing the list keeps passwords; ids are cleaned.
+    a.handle.set_ignore_apps(vec![
+        " notepad++.exe ".into(),
+        "".into(),
+        "Notepad++.exe".into(),
+    ])?;
+    let saved = config::Settings::load(&a.dir)?;
+    assert!(saved.passwords);
+    assert_eq!(saved.ignore_apps, vec!["notepad++.exe".to_owned()]);
+    assert_eq!(a.handle.status().ignore_apps, saved.ignore_apps);
+    // A save that fails changes nothing.
+    break_settings(&a.dir);
+    assert!(a.handle.exclude_app("other.exe").is_err());
+    assert_eq!(
+        a.handle.status().ignore_apps,
+        vec!["notepad++.exe".to_owned()]
+    );
+    stop(&[&a]);
+    Ok(())
+}
+
+/// The list in the settings file is what a new engine starts with.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ignore_list_is_loaded_at_start() -> anyhow::Result<()> {
+    let dir = fresh_dir("ignore-start");
+    config::Settings {
+        passwords: false,
+        ignore_apps: vec!["code.exe".into()],
+    }
+    .save(&dir)?;
+    let a = start_dev(dir, options("ignore-start"), TestClip::default())?;
+    assert_eq!(a.handle.status().ignore_apps, vec!["code.exe".to_owned()]);
+    stop(&[&a]);
     Ok(())
 }
