@@ -38,9 +38,9 @@ use core_app::pair::JoinTarget;
 use lifecycle::{Lifecycle, Started};
 use serde::Serialize;
 use status::{
-    CONFIRM_TEXT, CONFIRM_TITLE, NOTICE_GAP, RateLimit, SEND_HELD_LABEL, StatusDto, exclude_label,
-    exclude_offer, held_back_holds, held_back_text, held_text, menu_text, notices, passwords_line,
-    pause_label, shortcut_taken_text, state_label,
+    CONFIRM_TEXT, CONFIRM_TITLE, NOTICE_GAP, RateLimit, SEND_HELD_LABEL, SKIPPED_TEXT, StatusDto,
+    exclude_label, exclude_offer, held_back_holds, held_back_text, held_text, menu_text, notices,
+    passwords_line, pause_label, shortcut_taken_text, state_label,
 };
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -77,6 +77,9 @@ struct AppState {
     held_back: Mutex<Option<String>>,
     /// Pause, kept across a restart of the engine (sleep and wake).
     paused: Mutex<bool>,
+    /// A timed "Pause 60 s" that was running when the engine stopped: it ends
+    /// at its own deadline, also across sleep and wake.
+    pause_until: Mutex<Option<Instant>>,
     /// "Also sync passwords" as the engine had it after the user's last
     /// change, kept across a restart: an "off" that could not be saved must
     /// not turn back on when the engine re-reads the settings file.
@@ -105,6 +108,7 @@ impl AppState {
             save_error: Mutex::new(None),
             held_back: Mutex::new(None),
             paused: Mutex::new(false),
+            pause_until: Mutex::new(None),
             passwords: Mutex::new(None),
             seq: AtomicU64::new(0),
             notices: Mutex::new(RateLimit::new(NOTICE_GAP)),
@@ -120,6 +124,7 @@ impl AppState {
     fn start_options(&self, base: Options) -> Options {
         Options {
             paused: *lock(&self.paused),
+            pause_until: *lock(&self.pause_until),
             passwords_off: *lock(&self.passwords) == Some(false),
             ..base
         }
@@ -135,6 +140,17 @@ impl AppState {
             anyhow::Ok(handle)
         });
         (started, status_rx)
+    }
+
+    /// Stops the engine (`halt`: stay stopped), first noting a timed pause
+    /// that is still running, so the next engine ends it at the same moment.
+    fn stop(&self, halt: bool, limit: Duration) {
+        self.life.stop(halt, |h| {
+            *lock(&self.pause_until) = h.status().pause_ends;
+            if let Err(e) = h.shutdown(limit) {
+                eprintln!("{e:#}");
+            }
+        });
     }
 
     /// Switches Pause. Applied to the running engine and remembered for the
@@ -260,11 +276,7 @@ fn start_engine(app: &AppHandle) {
 
 /// Stops the engine (wiping a received password first). `halt`: stay stopped.
 fn stop_engine(app: &AppHandle, limit: Duration, halt: bool) {
-    app.state::<AppState>().life.stop(halt, |h| {
-        if let Err(e) = h.shutdown(limit) {
-            eprintln!("{e:#}");
-        }
-    });
+    app.state::<AppState>().stop(halt, limit);
 }
 
 /// Keeps the tray and the window up to date with the engine's status, and
@@ -428,6 +440,15 @@ fn build_menu(
             app,
             format!("notice:{i}"),
             menu_text(&format!("\u{26a0} {n}")),
+            false,
+            None::<&str>,
+        )?)?;
+    }
+    if s.last_copy_ignored {
+        menu.append(&MenuItem::with_id(
+            app,
+            "skipped",
+            SKIPPED_TEXT,
             false,
             None::<&str>,
         )?)?;
@@ -890,6 +911,42 @@ mod tests {
         state
             .life
             .stop(true, |h| h.shutdown(Duration::from_secs(10)).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Astra and Sol, review of 1349a38: a timed "Pause 60 s" must survive
+    /// sleep and wake: the new engine starts paused and ends it at the old
+    /// deadline, not early and not a full time later. One that ran out while
+    /// asleep is over.
+    #[test]
+    fn a_timed_pause_holds_across_a_restart_until_its_deadline() {
+        let dir = std::env::temp_dir().join(format!("omnihand-tray-tp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new(dir.clone());
+        assert!(matches!(state.start(test_options()).0, Started::Yes));
+        state.handle().unwrap().pause_for(Duration::from_secs(3));
+        let ends = state.status().pause_ends.expect("timed pause is running");
+        // Sleep: the engine stops with the pause still running.
+        state.stop(false, Duration::from_secs(10));
+        assert_eq!(*lock(&state.pause_until), Some(ends));
+        // Wake before the deadline: paused from the first moment, same end.
+        assert!(matches!(state.start(test_options()).0, Started::Yes));
+        let s = state.status();
+        assert!(s.paused, "still paused after the wake");
+        assert_eq!(s.pause_ends, Some(ends), "the old deadline, not a new one");
+        // Sleep again, past the deadline: no pause any more.
+        state.stop(false, Duration::from_secs(10));
+        std::thread::sleep(
+            ends.saturating_duration_since(Instant::now()) + Duration::from_millis(50),
+        );
+        assert!(matches!(state.start(test_options()).0, Started::Yes));
+        let s = state.status();
+        assert!(
+            !s.paused && s.pause_ends.is_none(),
+            "it ran out while asleep"
+        );
+        state.stop(true, Duration::from_secs(10));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

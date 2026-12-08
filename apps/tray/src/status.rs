@@ -59,6 +59,8 @@ pub struct StatusDto {
     pub pause_label: String,
     /// Why the global shortcut does not work, if it does not.
     pub shortcut_note: Option<String>,
+    /// The last copy was not synced because its app is excluded.
+    pub skipped_note: Option<&'static str>,
     /// Grows with every view built: the window drops a view older than the
     /// one it shows (an event and a command reply can arrive out of order).
     pub seq: u64,
@@ -128,6 +130,9 @@ pub fn held_back_text(device: Option<&str>) -> String {
 pub fn held_text() -> &'static str {
     "Held back: looks like a password - open omnihand to send it"
 }
+
+/// Shown while the last copy was skipped because of its app (never names text).
+pub const SKIPPED_TEXT: &str = "Skipped (ignored app)";
 
 /// The menu item (and window button) that sends the held copy as normal text.
 pub const SEND_HELD_LABEL: &str = "Send held copy as normal text";
@@ -280,6 +285,7 @@ impl StatusDto {
             ignore_apps: s.ignore_apps.clone(),
             pause_label: pause_label(s, Instant::now()),
             shortcut_note,
+            skipped_note: s.last_copy_ignored.then_some(SKIPPED_TEXT),
             seq: 0,
         }
     }
@@ -459,6 +465,18 @@ mod tests {
         // A pause set by hand has no countdown.
         s.pause_ends = None;
         assert_eq!(pause_label(&s, now), "Pause 60 s");
+    }
+
+    #[test]
+    fn an_ignored_copy_shows_as_skipped_until_a_newer_copy() {
+        let mut s = running();
+        let note = |s: &Status| StatusDto::new(s, None, vec![], None).skipped_note;
+        assert_eq!(note(&s), None);
+        s.last_copy_ignored = true;
+        s.last_copy_app = Some("code.exe".into());
+        assert_eq!(note(&s), Some("Skipped (ignored app)"));
+        s.last_copy_ignored = false;
+        assert_eq!(note(&s), None);
     }
 
     #[test]

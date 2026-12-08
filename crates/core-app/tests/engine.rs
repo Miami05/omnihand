@@ -105,6 +105,7 @@ fn options(name: &str) -> Options {
         host_window: Duration::from_secs(60),
         poll: Duration::from_millis(50),
         paused: false,
+        pause_until: None,
         passwords_off: false,
     }
 }
@@ -1000,6 +1001,51 @@ async fn timed_pause_ends_at_the_published_deadline() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A timed pause handed to a new engine (the app restarts it after sleep)
+/// holds from the first moment, ends at the given deadline, and is not started
+/// at all once that is past or when the pause is on by hand.
+#[tokio::test(flavor = "multi_thread")]
+async fn timed_pause_carries_over_to_a_new_engine() -> anyhow::Result<()> {
+    let ends = std::time::Instant::now() + Duration::from_millis(900);
+    let opts = Options {
+        pause_until: Some(ends),
+        ..options("tpause-carry")
+    };
+    let mut a = start_dev(fresh_dir("tpause-carry"), opts, TestClip::default())?;
+    let s = a.status.borrow().clone();
+    assert!(s.paused, "paused from the first moment");
+    assert_eq!(s.pause_ends, Some(ends));
+    assert!(
+        wait_status(&mut a, 5, |s| !s.paused && s.pause_ends.is_none()).await,
+        "ends by itself at the deadline"
+    );
+    stop(&[&a]);
+    // A deadline in the past is no pause.
+    let past = Options {
+        pause_until: Some(std::time::Instant::now() - Duration::from_millis(1)),
+        ..options("tpause-past")
+    };
+    let b = start_dev(fresh_dir("tpause-past"), past, TestClip::default())?;
+    assert!(!b.status.borrow().paused);
+    stop(&[&b]);
+    // A pause by hand has no end: the timer is ignored.
+    let manual = Options {
+        paused: true,
+        pause_until: Some(std::time::Instant::now() + Duration::from_millis(300)),
+        ..options("tpause-manual-carry")
+    };
+    let c = start_dev(
+        fresh_dir("tpause-manual-carry"),
+        manual,
+        TestClip::default(),
+    )?;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let s = c.status.borrow().clone();
+    assert!(s.paused && s.pause_ends.is_none(), "stays paused by hand");
+    stop(&[&c]);
+    Ok(())
+}
+
 /// Review focus 4: the timer never ends a pause the user set by hand, and never
 /// leaves the app paused forever.
 #[tokio::test(flavor = "multi_thread")]
@@ -1105,8 +1151,18 @@ async fn held_suspect_and_last_app_show_in_status() -> anyhow::Result<()> {
             && s.last_copy_app.as_deref() == Some("code.exe"))
         .await
     );
+    assert!(a.status.borrow().last_copy_ignored, "shown as skipped");
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_ne!(b.clip.text().as_deref(), Some("ignored copy"));
+    // A newer copy made in an app that is not excluded clears the note.
+    a.clip.mem.set_ignored(false);
+    *a.clip.app.lock().unwrap() = Some("notepad.exe".to_owned());
+    a.clip.copy("a normal copy");
+    assert!(wait_clip(&b.clip, "a normal copy").await);
+    assert!(
+        wait_status(&mut a, 10, |s| !s.last_copy_ignored).await,
+        "a newer copy clears the skipped note"
+    );
     stop(&[&a, &b]);
     Ok(())
 }

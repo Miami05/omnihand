@@ -62,6 +62,11 @@ function render(s) {
   pwLine.textContent = s.passwords_line || "";
   pwLine.classList.toggle("warn", !!s.passwords_warn);
 
+  // The last copy was made in an excluded app and not synced.
+  const skipped = $("skipped");
+  skipped.hidden = !s.skipped_note;
+  skipped.textContent = s.skipped_note || "";
+
   // A copy that looks like a password is held back (the text is never here).
   $("held").hidden = !s.held_suspect;
 

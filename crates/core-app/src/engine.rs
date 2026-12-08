@@ -61,6 +61,9 @@ pub struct Status {
     pub suspects_held: u64,
     /// Counts the copies skipped because they were made in an ignored app.
     pub ignored_copies: u64,
+    /// The last local copy was skipped because of its app ("Skipped (ignored
+    /// app)"); a newer copy made elsewhere clears it.
+    pub last_copy_ignored: bool,
     /// The app the last local copy was made in (exe name or bundle id), if
     /// known: what "Exclude this app" offers. Never text.
     pub last_copy_app: Option<String>,
@@ -168,6 +171,10 @@ pub struct Options {
     pub poll: Duration,
     /// Start paused (the app keeps Pause across a restart: sleep and wake).
     pub paused: bool,
+    /// Start paused until this moment (a timed "Pause 60 s" that was running
+    /// when the app stopped for sleep). Ignored once past, and while
+    /// [`Options::paused`] is on (a pause by hand has no end).
+    pub pause_until: Option<std::time::Instant>,
     /// Start with passwords off whatever the settings file says: the user's
     /// live choice, kept by the app across a restart, also when turning them
     /// off could not be saved. Turning them on later still saves as usual.
@@ -187,6 +194,7 @@ impl Options {
             host_window: pair::HOST_WINDOW,
             poll: DEFAULT_POLL,
             paused: false,
+            pause_until: None,
             passwords_off: false,
         }
     }
@@ -356,12 +364,17 @@ where
         passwords,
         ..Control::default()
     };
-    control.set_paused(opts.paused);
+    // A timed pause that is still running holds from the first moment too.
+    let timed = opts
+        .pause_until
+        .filter(|ends| !opts.paused && *ends > std::time::Instant::now());
+    control.set_paused(opts.paused || timed.is_some());
     let (ctl, _) = watch::channel(control);
     let (status, status_rx) = watch::channel(Status {
         passwords,
         ignore_apps: settings.ignore_apps,
-        paused: opts.paused,
+        paused: opts.paused || timed.is_some(),
+        pause_ends: timed,
         ..Status::default()
     });
     let (paired_rev, _) = watch::channel(0);
@@ -378,6 +391,10 @@ where
         pause_gen: Mutex::new(0),
     });
     let (cmd, cmd_rx) = mpsc::unbounded_channel();
+    if let Some(ends) = timed {
+        // The timer of generation 0 (nothing has changed the pause yet).
+        let _ = cmd.send(Cmd::PauseFor(0, ends));
+    }
     let (stop, stop_rx) = watch::channel(false);
     let (done_tx, done) = watch::channel(None);
     let engine_shared = shared.clone();
@@ -1308,9 +1325,13 @@ async fn report_events(
             SyncEvent::HeldCleared => status.send_modify(|s| s.held_suspect = None),
             SyncEvent::CopyIgnored { app } => status.send_modify(|s| {
                 s.ignored_copies = s.ignored_copies.wrapping_add(1);
+                s.last_copy_ignored = true;
                 s.last_copy_app = app;
             }),
-            SyncEvent::LocalCopy { app } => status.send_modify(|s| s.last_copy_app = app),
+            SyncEvent::LocalCopy { app } => status.send_modify(|s| {
+                s.last_copy_ignored = false;
+                s.last_copy_app = app;
+            }),
         }
     }
     std::future::pending().await
