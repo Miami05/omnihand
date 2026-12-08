@@ -9,6 +9,7 @@
 - **2b — Privacy filter:** skip concealed/transient clips (macOS pasteboard types, Windows clipboard formats) before anything is sent.
 - **2c — Pairing:** persistent device key + 6-digit pairing code (SPAKE2) → trusted-peer list; unknown peers are refused. Replaces the long connection code.
 - **2d — Tray app + v0.1:** Tauri tray/menu-bar app around the daemon, start at login, unsigned installers built by CI (`release.yml`), GitHub release. Built; see `2026-12-01-phase2d-tray-app.md`.
+- **v0.1.x follow-ups:** 2i different networks (passed 2026-12-08), 2f browser passwords, 2g several devices at once, 2h images. See the spec §6.1.
 
 **Tech Stack:** iroh 1.5, tokio, arboard (clipboard), objc2-app-kit (macOS types), windows-sys (Windows formats), spake2 + blake3 (pairing), directories (config dir), Tauri 2 (2d).
 
