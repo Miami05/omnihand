@@ -6,6 +6,8 @@
 //! Every "could not tell" path answers *sensitive* (fail closed): a missed normal
 //! copy is harmless, a leaked password is not.
 
+use crate::classify;
+
 /// True if the clip currently on the system clipboard is marked sensitive.
 pub fn current_clip_is_sensitive() -> bool {
     imp::is_sensitive()
@@ -17,11 +19,30 @@ pub fn change_token() -> Option<u64> {
     imp::change_token()
 }
 
-/// The app in front right now (macOS bundle id). `Ok(None)` where this is not
-/// checked (Windows, Linux); `Err(())` if the macOS lookup failed.
+/// The app in front when something was copied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrontApp {
+    /// Windows: lower-case exe name (`msedge.exe`). macOS: bundle id.
+    pub id: String,
+    /// Window title, read only when the app is a browser. Never logged.
+    pub title: Option<String>,
+}
+
+/// The app in front right now. Windows: `Ok(None)` when it cannot be told (never
+/// `Err`, so UAC or the lock screen do not hold back every copy). macOS: `Err(())`
+/// if the lookup failed (fail closed).
 #[allow(clippy::result_unit_err)] // the only failure is cannot tell, nothing to report
-pub fn frontmost_app() -> Result<Option<String>, ()> {
+pub fn frontmost_app() -> Result<Option<FrontApp>, ()> {
     imp::frontmost_app()
+}
+
+/// Lower-case file name of an executable path (either kind of separator).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn exe_name(path: &str) -> String {
+    path.rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase()
 }
 
 /// Reads the bundle id from `lsappinfo info -only bundleid` output, e.g.
@@ -43,7 +64,7 @@ fn parse_bundle_id(out: &str) -> Option<String> {
 #[derive(Default)]
 pub struct SourceTracker {
     token: Option<u64>,
-    app: Option<String>,
+    app: Option<FrontApp>,
     /// The lookup failed for the current clip: treat it as sensitive (fail closed).
     unknown: bool,
 }
@@ -51,11 +72,12 @@ pub struct SourceTracker {
 impl SourceTracker {
     /// Call with the current change token. `front` is asked only when the token
     /// changed, so a copy is attributed to the app in front at that moment.
-    /// Returns true if the current clip came from a password manager.
+    /// Returns true if the current clip came from a password manager or Edge's
+    /// password page, or if the lookup failed.
     pub fn update(
         &mut self,
         token: Option<u64>,
-        front: impl FnOnce() -> Result<Option<String>, ()>,
+        front: impl FnOnce() -> Result<Option<FrontApp>, ()>,
     ) -> bool {
         if token.is_some() && token != self.token {
             self.token = token;
@@ -64,15 +86,15 @@ impl SourceTracker {
             self.app = found.ok().flatten();
         }
         self.unknown
-            || self
-                .app
-                .as_deref()
-                .is_some_and(crate::classify::is_password_app)
+            || self.app.as_ref().is_some_and(|a| {
+                classify::is_password_app(&a.id)
+                    || classify::is_edge_password_page(&a.id, a.title.as_deref().unwrap_or(""))
+            })
     }
 
     /// The app the current clip was copied in, if known.
-    pub fn app(&self) -> Option<&str> {
-        self.app.as_deref()
+    pub fn app(&self) -> Option<&FrontApp> {
+        self.app.as_ref()
     }
 }
 
@@ -118,7 +140,7 @@ mod imp {
     /// Asks LaunchServices directly: NSWorkspace's frontmostApplication goes stale
     /// in a command-line process that runs no main run loop.
     #[allow(clippy::result_unit_err)] // the only failure is cannot tell, nothing to report
-    pub fn frontmost_app() -> Result<Option<String>, ()> {
+    pub fn frontmost_app() -> Result<Option<super::FrontApp>, ()> {
         let asn = lsappinfo(&["front"]).ok_or(())?;
         let asn = asn.trim();
         if asn.is_empty() {
@@ -126,7 +148,7 @@ mod imp {
         }
         let info = lsappinfo(&["info", "-only", "bundleid", asn]).ok_or(())?;
         // A front app without a bundle id (e.g. a bare command-line tool) is fine.
-        Ok(super::parse_bundle_id(&info))
+        Ok(super::parse_bundle_id(&info).map(|id| super::FrontApp { id, title: None }))
     }
 
     /// Runs lsappinfo with a 1 s limit, so a hung lookup cannot stall the sync loop.
@@ -162,11 +184,19 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
+    use super::classify;
+    use windows_sys::Win32::Foundation::{CloseHandle, HWND};
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
-        OpenClipboard, RegisterClipboardFormatW,
+        CloseClipboard, GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber,
+        IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
     };
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+    };
 
     /// Presence alone means "do not touch".
     const EXCLUDE: [&str; 2] = [
@@ -212,10 +242,57 @@ mod imp {
         Some(u64::from(unsafe { GetClipboardSequenceNumber() }))
     }
 
-    /// Windows password managers mark their copies; no app check needed yet.
-    #[allow(clippy::result_unit_err)] // the only failure is cannot tell, nothing to report
-    pub fn frontmost_app() -> Result<Option<String>, ()> {
-        Ok(None)
+    /// The program that owns the foreground window (or, failing that, the
+    /// clipboard). Any failure is "unknown app" (`Ok(None)`), never `Err`. The window
+    /// title is read only for browsers, with plain `GetWindowTextW` (no UI Automation).
+    #[allow(clippy::result_unit_err)] // keeps the same signature as macOS
+    pub fn frontmost_app() -> Result<Option<super::FrontApp>, ()> {
+        // SAFETY: plain queries; every handle opened is closed in `exe_of_window`.
+        let hwnd = unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() {
+                GetClipboardOwner()
+            } else {
+                fg
+            }
+        };
+        if hwnd.is_null() {
+            return Ok(None);
+        }
+        let Some(path) = exe_path_of_window(hwnd) else {
+            return Ok(None);
+        };
+        let id = super::exe_name(&path);
+        let title = classify::is_browser(&id).then(|| window_title(hwnd));
+        Ok(Some(super::FrontApp { id, title }))
+    }
+
+    fn exe_path_of_window(hwnd: HWND) -> Option<String> {
+        // SAFETY: `pid` is a valid out pointer; the process handle is closed on every
+        // path; `buf` and `len` describe a writable buffer of `len` UTF-16 units.
+        unsafe {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 {
+                return None;
+            }
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+            CloseHandle(h);
+            ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+        }
+    }
+
+    fn window_title(hwnd: HWND) -> String {
+        let mut buf = [0u16; 512];
+        // SAFETY: `buf` is writable for the length given.
+        let n = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
     }
 
     /// Reads a DWORD clipboard format. `None` if it could not be read for any reason.
@@ -260,7 +337,7 @@ mod imp {
     }
 
     #[allow(clippy::result_unit_err)] // the only failure is cannot tell, nothing to report
-    pub fn frontmost_app() -> Result<Option<String>, ()> {
+    pub fn frontmost_app() -> Result<Option<super::FrontApp>, ()> {
         Ok(None)
     }
 }
@@ -285,14 +362,21 @@ mod tests {
         );
     }
 
+    fn front(id: &str, title: Option<&str>) -> Result<Option<FrontApp>, ()> {
+        Ok(Some(FrontApp {
+            id: id.into(),
+            title: title.map(Into::into),
+        }))
+    }
+
     #[test]
     fn copy_in_password_app_is_sensitive() {
         let mut t = SourceTracker::default();
-        assert!(!t.update(Some(1), || Ok(Some("com.apple.Terminal".into()))));
-        assert!(t.update(Some(2), || Ok(Some("com.apple.Passwords".into()))));
+        assert!(!t.update(Some(1), || front("com.apple.Terminal", None)));
+        assert!(t.update(Some(2), || front("com.apple.Passwords", None)));
         // Same clip, now another app is in front: still from the Passwords app.
         assert!(t.update(Some(2), || panic!("must not ask again")));
-        assert!(!t.update(Some(3), || Ok(Some("com.apple.Safari".into()))));
+        assert!(!t.update(Some(3), || front("com.apple.Safari", None)));
         assert!(!t.update(Some(4), || Ok(None)));
         // Lookup failed: fail closed until the next copy.
         assert!(t.update(Some(5), || Err(())));
@@ -303,5 +387,51 @@ mod tests {
     fn unknown_token_never_asks() {
         let mut t = SourceTracker::default();
         assert!(!t.update(None, || panic!("must not ask")));
+    }
+
+    #[test]
+    fn edge_password_page_counts_as_password_app() {
+        let mut t = SourceTracker::default();
+        assert!(t.update(Some(1), || front(
+            "msedge.exe",
+            Some("Settings - Personal - Microsoft Edge")
+        )));
+        assert!(!t.update(Some(2), || front("msedge.exe", Some("News - Bing"))));
+    }
+
+    #[test]
+    fn windows_password_app_by_exe() {
+        let mut t = SourceTracker::default();
+        assert!(t.update(Some(1), || front("keepassxc.exe", None)));
+    }
+
+    #[test]
+    fn unknown_app_is_not_sensitive_but_a_failed_lookup_is() {
+        let mut t = SourceTracker::default();
+        assert!(!t.update(Some(1), || Ok(None)));
+        assert!(t.update(Some(2), || Err(())));
+    }
+
+    #[test]
+    fn exe_name_is_the_lower_case_basename() {
+        assert_eq!(
+            exe_name(r"C:\Program Files\KeePassXC\KeePassXC.exe"),
+            "keepassxc.exe"
+        );
+        assert_eq!(exe_name("msedge.exe"), "msedge.exe");
+    }
+
+    #[test]
+    fn tracker_keeps_the_app_for_the_current_clip() {
+        let mut t = SourceTracker::default();
+        t.update(Some(1), || front("code.exe", None));
+        assert_eq!(t.app().map(|a| a.id.as_str()), Some("code.exe"));
+    }
+
+    /// Windows never fails closed on the lookup: whatever is in front, it is `Ok`.
+    #[cfg(windows)]
+    #[test]
+    fn windows_lookup_never_errors() {
+        assert!(frontmost_app().is_ok());
     }
 }

@@ -16,8 +16,8 @@ pub struct SystemClipboard {
 }
 
 impl SystemClipboard {
-    /// The app the current clip was copied in, if known (macOS).
-    pub fn source_app(&self) -> Option<&str> {
+    /// The app the current clip was copied in, if known.
+    pub fn source_app(&self) -> Option<&sensitive::FrontApp> {
         self.source.app()
     }
 

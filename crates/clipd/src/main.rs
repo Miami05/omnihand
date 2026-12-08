@@ -132,7 +132,7 @@ async fn check_clipboard() -> anyhow::Result<()> {
         now_sensitive
     };
     if let Some(app) = clip.source_app() {
-        writeln!(std::io::stdout(), "copied in: {app}")?;
+        writeln!(std::io::stdout(), "copied in: {}", app.id)?;
     }
     let verdict = if sensitive {
         "sensitive - would NOT be sent"
