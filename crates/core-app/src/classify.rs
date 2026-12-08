@@ -122,7 +122,7 @@ fn known_token(tok: &str) -> bool {
 }
 
 fn is_token_separator(c: char) -> bool {
-    c.is_whitespace() || "=:\"',;()<>[]{}`|*".contains(c)
+    c.is_whitespace() || "=:\"',;()<>[]{}`|*&?/#@\\".contains(c)
 }
 
 /// True if the text holds a well-known secret-key format (GitHub, GitLab, OpenAI
@@ -369,6 +369,21 @@ mod tests {
             "GITHUB_TOKEN=ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         ));
         assert!(!known_key("the ghp_ prefix marks GitHub tokens"));
+    }
+
+    #[test]
+    fn known_keys_inside_a_url() {
+        let k = "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        for text in [
+            format!("https://example.invalid/callback?token={k}&next=home"),
+            format!("https://example.invalid/callback?next=home&token={k}"),
+            format!("https://example.invalid/hook/{k}/run"),
+            format!("https://example.invalid/page#{k}"),
+            format!("https://{k}@example.invalid/repo.git"),
+        ] {
+            assert!(known_key(&text), "{text}");
+        }
+        assert!(!known_key("https://example.invalid/callback?next=home&x=1"));
     }
 
     #[test]
