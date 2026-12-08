@@ -9,7 +9,7 @@ that could read what you copy.
 *Formerly **clipmesh**. Renamed in v0.1.1, because several other projects already use that name.*
 
 **Status: v0.1 alpha.** Text syncs between two paired computers (Windows ↔ macOS). This is
-Phase 2 of a [12-phase roadmap](docs/superpowers/specs/2026-12-01-omnihand-design.md) toward full
+Phase 2 of a [16-phase roadmap](docs/superpowers/specs/2026-12-01-omnihand-design.md) toward full
 continuity across Windows, macOS, iPhone and Android: files, then screens.
 
 ## Install
@@ -94,7 +94,7 @@ cargo run --release -p omnihand-tray   # the app
 cargo test --workspace                 # all tests
 ```
 
-On Linux, leave the app out (it needs webkit2gtk; the Linux app is Phase 8):
+On Linux, leave the app out (it needs webkit2gtk; the Linux app is Phase 3):
 `cargo test --workspace --exclude omnihand-tray`. Installers are built by
 [`release.yml`](.github/workflows/release.yml) on a `v*` tag.
 

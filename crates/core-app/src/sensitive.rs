@@ -257,7 +257,7 @@ mod imp {
 
 #[cfg(not(any(target_os = "macos", windows)))]
 mod imp {
-    /// Linux marker (`x-kde-passwordManagerHint`) comes with Linux support (Phase 8).
+    /// Linux marker (`x-kde-passwordManagerHint`) comes with Linux support (Phase 3).
     pub fn is_sensitive() -> bool {
         false
     }
