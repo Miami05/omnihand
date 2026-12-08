@@ -1,7 +1,7 @@
 # omnihand — Design
 
-*Working name; can be renamed before going public.*
-**Owner:** Miami05 (solo) · **Date:** 2026-12-01 · **Status:** approved; Phase 2 built, v0.1.0 alpha ready (2026-12-04)
+*Formerly "clipmesh"; renamed to omnihand in v0.1.1 (2026-12-07).*
+**Owner:** Miami05 (solo) · **Date:** 2026-12-01 · **Status:** approved; Phase 2 built, v0.1.1 alpha released (2026-12-07); roadmap additions 2026-12-08 (§6.1–6.3)
 
 ## 1. Intent — why this exists
 
@@ -30,7 +30,11 @@ then other people use it.
 
 **Non-goals (for now)**
 - Local AI / Smart Paste (not in scope; also excluded by NLnet Restack).
-- Shared mouse/keyboard (Deskflow already does this).
+- An own voice assistant or a Siri replacement. omnihand only offers small
+  actions that Siri, Shortcuts and other assistants can call (§6.3).
+
+*Shared mouse/keyboard was a non-goal here until 2026-12-04; it is now on the
+roadmap (§6.2).*
 - Reverse-engineering Apple protocols (AWDL, iCloud Universal Clipboard).
 
 **Anti-goals — failure even if it "works"**
@@ -91,7 +95,8 @@ Android `EXTRA_IS_SENSITIVE`, Linux `x-kde-passwordManagerHint`.
 | 0 | Setup: repo, licence, Rust on Windows + Mac, CI skeleton | empty workspace builds on both machines and in CI | 1–2 wk |
 | 1 | First connection: two CLI programs, text over iroh, same Wi-Fi | a line typed on Windows appears on the Mac | 3–4 wk |
 | 2 | Desktop clipboard: background watcher both sides, 6-digit pairing, privacy filter, Tauri tray | Ctrl+C on Windows → Cmd+V on Mac. **Release v0.1 alpha** | 4–6 wk |
-| 3 | iPhone: Swift app over UniFFI, receive clips, keyboard ext. paste, Action Button/Back Tap send | Windows ↔ iPhone works both ways | 6–8 wk |
+| 2f–2i | v0.1.x follow-ups, see §6.1 | each one ships as a small update | 1–2 wk each |
+| 3 | iPhone: Swift app over UniFFI, QR pairing, receive clips, keyboard ext. paste, send via App Intents (Siri, Shortcuts, Action Button, Back Tap, Control Center, Lock Screen), share sheet (§6.3) | Windows ↔ iPhone works both ways | 6–8 wk |
 | 4 | File drop: photos/files/folders between all devices | file sent Windows → iPhone → Mac | 3–4 wk |
 | 5 | Android: Kotlin app, QS tile, share target | Android joins the mesh | 4–6 wk |
 | 6 | v1.0: signed installers, docs, website, grant application | public v1.0 | 3–4 wk |
@@ -102,6 +107,75 @@ Android `EXTRA_IS_SENSITIVE`, Linux `x-kde-passwordManagerHint`.
 | 11 | Automatic iPhone sync via Apple's EU DMA API | EU iPhone syncs with no tap | when Apple ships (≈ late 2027–2028) |
 
 Phases 0–3 ≈ 5–6 months at ~10 h/week (rough estimate).
+
+**Agreed order (owner, 2026-12-04):** 2f → 2g → 2h → Phase 3 → 4 → 5.
+
+### 6.1 v0.1.x follow-ups (owner, 2026-12-04)
+
+| # | What | Status |
+|---|---|---|
+| 2i | **Different networks:** sync works when the devices are on different networks, through the encrypted n0 relay | ✅ **Passed 2026-12-08** with v0.1.1: Mac on a phone hotspot, Windows on home Wi-Fi, copies in both directions |
+| 2f | **Browser passwords:** recognise passwords copied from the password managers of Edge, Chrome, Firefox and Safari, and from websites. Plan: `plans/2026-12-01-phase2d-tray-app.md`, "Next after v0.1" | next |
+| 2g | **Several devices at once:** more than one paired device in a live session (today a third device waits) | after 2f |
+| 2h | **Images** in the clipboard | after 2g |
+
+### 6.2 Later additions (owner, 2026-12-04)
+
+- **QR pairing** for phones (Phase 3 iPhone, Phase 5 Android): the desktop
+  shows a QR code with its device id and a one-time secret, and the phone
+  scans it. Between computers the 6-digit code stays. The one-time code
+  confirmation is kept everywhere: no pairing without the user confirming it.
+- **Send without the app, via QR** (after Phase 4): a device without omnihand
+  scans a QR and a web page receives one clip or file, end-to-end encrypted.
+- **Send tab:** a browser extension opens the current link on the other
+  device. Small; after Phase 4.
+- **Shared mouse & keyboard:** move the pointer across the screen edge to the
+  other computer (Universal-Control style); drag files across with Phase 4.
+  Moving running windows between operating systems is not possible, so
+  Phase 9 mirroring covers that need.
+
+### 6.3 Siri, Shortcuts and AI assistants (owner, 2026-12-08)
+
+Why it fits: on the iPhone, sending always needs one action (§3), and voice
+assistants are now where people start such actions. omnihand does not build an
+assistant of its own (§2); it offers a few **App Intents** that every trigger
+can call.
+
+**Phase 3 intents:**
+- **Send clipboard** to a paired device (default: the last one used).
+- **Get latest clip** from a paired device, returned as text so other actions
+  can use it.
+- **Send text** given as a parameter (from Shortcuts or a share sheet).
+
+**Where they show up:** Siri by voice ("Send my clipboard with omnihand"),
+the Shortcuts app, the Action Button, Back Tap (Settings → Accessibility →
+Touch), a Control Center / Lock Screen control, and widgets.
+
+**"Send a clip to your AI":** no AI code in omnihand. Shortcuts already chains
+intents: *Get latest clip* → *Ask ChatGPT* / *Ask Claude* / Gemini → *Send
+text* back to the PC. A copy on the PC can then be answered on the iPhone,
+and the answer comes back to the PC clipboard. We document ready-made
+shortcuts instead of building AI features.
+
+**Design rules from the state of Siri in late 2026** (owner's research; Apple
+details change often, so check them again when Phase 3 starts):
+- **Do not depend on the new LLM "Siri AI".** On EU iPhones it is held back
+  by the DMA dispute, German is not a supported language yet, it needs recent
+  iPhones, and free cloud use is limited. Every intent must work with
+  **Classic Siri, Shortcuts and the hardware buttons**, with no Apple
+  Intelligence needed.
+- **Intents run on the device.** They talk to the paired PC over omnihand's
+  own end-to-end encrypted connection, so they need no cloud and use no Siri
+  cloud quota. Text never goes to Apple or an AI provider unless the user
+  chains one in.
+- **Short spoken phrases.** Classic Siri is turn-based and cuts users off,
+  so phrases stay short and fixed. Add a Vocal Shortcut hint in the docs.
+- **App Skills / Siri AI app control** (multi-step actions, App Store from
+  spring 2027) is a later extra once it is available in the EU, not a
+  requirement for Phase 3.
+- **Password rule stays:** an intent never sends a clip that iOS or a
+  password manager marks as sensitive unless *Also sync passwords* is on on
+  both devices.
 
 ## 7. Repo layout (Phase 0)
 
