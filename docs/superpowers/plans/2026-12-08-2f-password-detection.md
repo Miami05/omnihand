@@ -104,9 +104,10 @@ fn browsers_are_known() {
 
 #[test]
 fn edge_password_page_needs_edge_and_title() {
-    assert!(is_edge_password_page("msedge.exe", EDGE_TITLE_EN));
-    assert!(is_edge_password_page("msedge.exe", EDGE_TITLE_DE));
-    assert!(!is_edge_password_page("chrome.exe", EDGE_TITLE_EN));
+    assert!(is_edge_password_page("msedge.exe", "Einstellungen - Geschäftlich – Microsoft\u{200B} Edge"));
+    assert!(is_edge_password_page("msedge.exe", "Settings - Personal - Microsoft Edge"));
+    assert!(!is_edge_password_page("msedge.exe", "Settings · GitHub - Microsoft Edge"));
+    assert!(!is_edge_password_page("chrome.exe", "Settings - Personal - Google Chrome"));
     assert!(!is_edge_password_page("msedge.exe", "How to reset your password - Bing"));
 }
 
@@ -153,22 +154,22 @@ fn mixed_order_ids_are_an_accepted_false_alarm() {
 }
 ```
 
-`EDGE_TITLE_EN` / `EDGE_TITLE_DE` are `pub(crate) const`s in `classify.rs` holding the
-stable part of the real window titles (see Step 3).
+`EDGE_TITLE_EN` / `EDGE_TITLE_DE` are `pub(crate) const` title prefixes (see Step 3).
 
 - [ ] **Step 2: Run to verify they fail**
 
 Run: `cargo test -p core-app classify`
 Expected: FAIL (module does not exist).
 
-- [ ] **Step 3: Capture the real Edge titles**
+- [ ] **Step 3: Edge titles (captured 2026-12-08, done)**
 
-On the owner PC open `edge://wallet/passwords` in a normal Edge window (view only,
-save nothing; Edge auto-signs into the work profile). Read the window title with
-PowerShell `(Get-Process msedge | ? MainWindowTitle).MainWindowTitle`, once with
-Edge in English and once in German (or ask the owner for the German title). Put the
-most specific stable part (not the tab-count suffix) into `EDGE_TITLE_EN` /
-`EDGE_TITLE_DE`; match with `title.contains(..)`.
+`edge://wallet/passwords` redirects to `edge://settings/autofill/passwords`, and the
+window title is only the generic settings title, the same for **every** Edge settings
+page: `Einstellungen - Geschäftlich – Microsoft\u{200B} Edge` (German; profile name in
+the middle, en dash U+2013, zero-width space U+200B before "Edge"). The check is:
+exe `msedge.exe` **and** the title starts with `EDGE_TITLE_DE = "Einstellungen - "` or
+`EDGE_TITLE_EN = "Settings - "`. Every copy from any Edge settings page is held back
+as a password (trade-off: copies from Edge settings are rare).
 
 - [ ] **Step 4: Implement `classify.rs`**
 
@@ -243,7 +244,7 @@ fn front(id: &str, title: Option<&str>) -> Result<Option<FrontApp>, ()> {
 #[test]
 fn edge_password_page_counts_as_password_app() {
     let mut t = SourceTracker::default();
-    assert!(t.update(Some(1), || front("msedge.exe", Some(crate::classify::EDGE_TITLE_EN))));
+    assert!(t.update(Some(1), || front("msedge.exe", Some("Settings - Personal - Microsoft Edge"))));
     assert!(!t.update(Some(2), || front("msedge.exe", Some("News - Bing"))));
 }
 

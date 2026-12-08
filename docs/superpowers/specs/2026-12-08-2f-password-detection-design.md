@@ -110,10 +110,10 @@ where possible (markers, app), otherwise right after:
   exe) and the matching macOS bundle ids incl. Safari.
 
 ### 5.4 Edge password page
-Sensitive when the exe is `msedge.exe` **and** the window title matches the Wallet
-password page in English or German. *(Builder: capture the real titles by opening
-`edge://wallet/passwords` in a normal Edge window — viewing only, saving nothing — in
-EN and DE, and match the most specific stable part.)*
+Sensitive when the exe is `msedge.exe` **and** the window title starts with
+`Settings - ` / `Einstellungen - `. Captured 2026-12-08: the password page
+(`edge://wallet/passwords` redirects to `edge://settings/autofill/passwords`) has only
+the generic settings title, so every Edge settings page counts (copies there are rare).
 
 ### 5.5 Look-check (browsers only) and known keys (everywhere)
 Pure, platform-neutral function, unit-tested with a table of examples.
