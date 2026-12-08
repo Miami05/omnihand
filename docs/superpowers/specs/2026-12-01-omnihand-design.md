@@ -42,7 +42,7 @@ roadmap (§6.2).*
 
 **Anti-goals — failure even if it "works"**
 - Clipboard content readable by any server, including ours.
-- Passwords from password managers leaving the device without the owner's explicit opt-in (2e: `--with-passwords` on BOTH devices; received passwords are excluded from clipboard history and cleared after 30 s; they never enter omnihand history in Phase 7).
+- Passwords from password managers leaving the device without the owner's explicit opt-in (2e: `--with-passwords` on BOTH devices; received passwords are excluded from clipboard history and cleared after 30 s; they never enter omnihand history in Phase 12).
 - Tricks that get the app banned from App Store / Play Store
   (background-audio hacks, AccessibilityService clipboard spying).
 - Built on employer time/equipment in a way that clouds ownership.
@@ -78,7 +78,7 @@ roadmap (§6.2).*
             │ core-crypto pairing (6-digit code, SPAKE2),     │
             │             per-device keys, revocation         │
             │ core-clip   clip model, dedupe, privacy filter  │
-            │ core-store  SQLite history (encrypted)  [Ph. 7] │
+            │ core-store  SQLite history (encrypted)  [Ph.12] │
             └──────┬──────────────┬──────────────┬────────────┘
                    │              │              │ UniFFI (one façade crate)
    Windows: Win32 clipboard   macOS: NSPasteboard   iOS: Swift app      Android: Kotlin app
@@ -99,20 +99,27 @@ Android `EXTRA_IS_SENSITIVE`, Linux `x-kde-passwordManagerHint`.
 | 1 | First connection: two CLI programs, text over iroh, same Wi-Fi | a line typed on Windows appears on the Mac | 3–4 wk |
 | 2 | Desktop clipboard: background watcher both sides, 6-digit pairing, privacy filter, Tauri tray | Ctrl+C on Windows → Cmd+V on Mac. **Release v0.1 alpha** | 4–6 wk |
 | 2f–2i | v0.1.x follow-ups, see §6.1 | each one ships as a small update | 1–2 wk each |
-| 3 | iPhone: Swift app over UniFFI, QR pairing, receive clips, keyboard ext. paste, send via App Intents (Siri, Shortcuts, Action Button, Back Tap, Control Center, Lock Screen), share sheet (§6.3) | Windows ↔ iPhone works both ways | 6–8 wk |
-| 4 | File drop: photos/files/folders between all devices | file sent Windows → iPhone → Mac | 3–4 wk |
-| 5 | Android: Kotlin app, QS tile, share target | Android joins the mesh | 4–6 wk |
-| 6 | v1.0: signed installers, docs, website, grant application | public v1.0 | 3–4 wk |
-| 7 | Searchable history (encrypted SQLite + full-text search) | find a clip from last week on any device | 3–4 wk |
-| 8 | Linux (Wayland via wl-clipboard-rs + GNOME extension, X11) | Linux joins the mesh | 4–6 wk |
-| 9 | Screen mirroring (desktop↔desktop, Android→PC, iPhone→PC) | phone screen visible on PC | 6–10 wk |
-| 10 | Tablet as extra screen (virtual display driver on Windows, macOS virtual display) | iPad/Android tablet extends the PC desktop | 8–12 wk |
-| 3+ | Bring your own AI: optional add-on, open model on the user's own computer, reachable from the iPhone (§6.4) | Action Button → own Mac answers → answer on iPhone and PC clipboard | 3–4 wk |
-| 11 | Automatic iPhone sync via Apple's EU DMA API | EU iPhone syncs with no tap | when Apple ships (≈ late 2027–2028) |
+| 3 | Linux: clipboard on X11 and Wayland (wl-clipboard-rs, GNOME extension where needed), password marker `x-kde-passwordManagerHint`, tray app (webkit2gtk), packages | Linux joins the mesh as the third desktop | 4–6 wk |
+| 4 | iPhone: Swift app over UniFFI, QR pairing, receive clips, keyboard ext. paste, send via App Intents (Action Button, Back Tap, Control Center, Lock Screen, Shortcuts, Siri phrases EN/DE; Siri never required), share sheet (§6.3) | Windows ↔ iPhone works both ways | 6–8 wk |
+| 5 | Android: Kotlin app over the same UniFFI bridge, QR pairing, Quick Settings tile, share target, home-screen shortcuts | Android joins the mesh | 4–6 wk |
+| 6 | Bring your own AI: optional add-on, open model on the user's own devices, automatic model choice, "use my strongest device" (§6.4) | Action Button → own Mac answers → answer on the phone and the PC clipboard | 3–4 wk |
+| 7 | File drop: photos/files/folders between all devices | file sent Windows → iPhone → Mac | 3–4 wk |
+| 8 | v1.0: signed installers, docs, website, grant application | public v1.0 | 3–4 wk |
+| 9 | Send without the app via QR: a web page receives one clip or file (§6.2) | a phone without omnihand sends a photo to the PC | 2–3 wk |
+| 10 | Send tab: browser extension opens the current link on the other device (§6.2) | a link opens on the other device with one click | 1–2 wk |
+| 11 | Shared mouse & keyboard: pointer across the screen edge, drag files (§6.2) | one mouse and keyboard drive Windows and the Mac | 6–8 wk |
+| 12 | Searchable history (encrypted SQLite + full-text search) | find a clip from last week on any device | 3–4 wk |
+| 13 | Screen mirroring (desktop↔desktop, Android→PC, iPhone→PC) | phone screen visible on PC | 6–10 wk |
+| 14 | Tablet as extra screen (virtual display driver on Windows, macOS virtual display) | iPad/Android tablet extends the PC desktop | 8–12 wk |
+| 15 | Automatic iPhone sync via Apple's EU DMA API | EU iPhone syncs with no tap | when Apple ships (≈ late 2027–2028) |
 
-Phases 0–3 ≈ 5–6 months at ~10 h/week (rough estimate).
+Estimates are rough, at ~10 h/week.
 
-**Agreed order (owner, 2026-12-04):** 2f → 2g → 2h → Phase 3 → (3+ own AI) → 4 → 5.
+**Agreed order (owner, 2026-12-08):** 2f → 2g → 2h → 3 Linux → 4 iPhone →
+5 Android → 6 own AI → 7 files → 8 v1.0 → 9 → 10 → 11 → 12 → 13 → 14 → 15.
+*Renumbered 2026-12-08: Linux moved up from 8 to 3, Android to right after the
+iPhone (same UniFFI bridge and QR pairing), the extras of §6.2 got their own
+numbers. Older plans and release notes use the old numbers.*
 
 ### 6.1 v0.1.x follow-ups (owner, 2026-12-04)
 
@@ -125,18 +132,19 @@ Phases 0–3 ≈ 5–6 months at ~10 h/week (rough estimate).
 
 ### 6.2 Later additions (owner, 2026-12-04)
 
-- **QR pairing** for phones (Phase 3 iPhone, Phase 5 Android): the desktop
+- **QR pairing** for phones (Phase 4 iPhone, Phase 5 Android): the desktop
   shows a QR code with its device id and a one-time secret, and the phone
   scans it. Between computers the 6-digit code stays. The one-time code
   confirmation is kept everywhere: no pairing without the user confirming it.
-- **Send without the app, via QR** (after Phase 4): a device without omnihand
+- **Send without the app, via QR** (Phase 9, after file drop): a device without omnihand
   scans a QR and a web page receives one clip or file, end-to-end encrypted.
 - **Send tab:** a browser extension opens the current link on the other
-  device. Small; after Phase 4.
+  device. Small; Phase 10.
 - **Shared mouse & keyboard:** move the pointer across the screen edge to the
-  other computer (Universal-Control style); drag files across with Phase 4.
+  other computer (Universal-Control style), Phase 11; drag files across using
+  the Phase 7 file drop.
   Moving running windows between operating systems is not possible, so
-  Phase 9 mirroring covers that need.
+  Phase 13 mirroring covers that need.
 
 ### 6.3 Siri, Shortcuts and AI assistants (owner, 2026-12-08)
 
@@ -146,7 +154,7 @@ Siri (§2); it offers a few **App Intents** that every trigger can call. Siri is
 never required: the Action Button, Back Tap and Lock Screen reach the same
 actions.
 
-**Phase 3 intents:**
+**Phase 4 intents:**
 - **Send clipboard** to a paired device (default: the last one used).
 - **Get latest clip** from a paired device, returned as text so other actions
   can use it.
@@ -163,7 +171,7 @@ and the answer comes back to the PC clipboard. We document ready-made
 shortcuts for this. omnihand's own optional AI is §6.4.
 
 **Design rules from the state of Siri in late 2026** (owner's research; Apple
-details change often, so check them again when Phase 3 starts):
+details change often, so check them again when Phase 4 starts):
 - **Do not depend on the new LLM "Siri AI".** On EU iPhones it is held back
   by the DMA dispute, German is not a supported language yet, it needs recent
   iPhones, and free cloud use is limited. Every intent must work with
@@ -177,12 +185,12 @@ details change often, so check them again when Phase 3 starts):
   so phrases stay short and fixed. Add a Vocal Shortcut hint in the docs.
 - **App Skills / Siri AI app control** (multi-step actions, App Store from
   spring 2027) is a later extra once it is available in the EU, not a
-  requirement for Phase 3.
+  requirement for Phase 4.
 - **Password rule stays:** an intent never sends a clip that iOS or a
   password manager marks as sensitive unless *Also sync passwords* is on on
   both devices.
 
-### 6.4 Bring your own AI (owner, 2026-12-08)
+### 6.4 Bring your own AI — Phase 6 (owner, 2026-12-08)
 
 An optional AI add-on: off by default, outside the core, the same for every
 user, and with **no server run by the project**. Each user's AI runs on that
@@ -199,7 +207,8 @@ user's own devices.
   over omnihand's end-to-end encrypted link to the user's computer, which
   answers; this works away from home through the relay, and the computer must
   be awake. (2) A small on-device model (1–3B) for short jobs, offline.
-- **Triggers:** the Phase 3 App Intents (§6.3), e.g. a new *Ask AI about this
+  Android (Phase 5) works the same way.
+- **Triggers:** the Phase 4 App Intents (§6.3), e.g. a new *Ask AI about this
   clip* intent on the Action Button: PC clip → own model → answer on the
   iPhone and copied to the PC clipboard. No Siri needed.
 - **Rules:** never a shared server, and never one user's AI serving other
@@ -248,14 +257,14 @@ know model sizes.
 omnihand/
   Cargo.toml            # workspace
   crates/core-net, core-crypto, core-clip, clipd (CLI/daemon)
-  apps/desktop (Tauri, Ph.2)  apps/ios (Ph.3)  apps/android (Ph.5)
+  apps/tray (Tauri, Ph.2)  apps/ios (Ph.4)  apps/android (Ph.5)
   docs/  .github/workflows/ci.yml
   LICENSE-MIT  LICENSE-APACHE  README.md  SECURITY.md
 ```
 
 ## 8. Decided vs. left to the builder
 
-**Decided by owner:** all 12 phases including the add-ons; Windows + iPhone is
+**Decided by owner:** all phases (16 since 2026-12-08) including the add-ons; Windows + iPhone is
 the target pair; open source on GitHub `Miami05`; solo; work on both the
 Windows laptop and the Mac.
 
