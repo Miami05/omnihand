@@ -2,6 +2,7 @@
 //! settings and paired devices on disk, the real system clipboard, and the sync
 //! engine.
 
+pub mod classify;
 pub mod clipboard;
 pub mod config;
 pub mod engine;
