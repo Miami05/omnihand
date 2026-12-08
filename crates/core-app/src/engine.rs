@@ -1131,6 +1131,11 @@ async fn report_events(
                 s.passwords_held_back = s.passwords_held_back.wrapping_add(1);
                 s.held_back_by = Some(peer.to_owned());
             }),
+            // Shown in the status from Task 5 on.
+            SyncEvent::SuspectHeld { .. }
+            | SyncEvent::HeldCleared
+            | SyncEvent::CopyIgnored { .. }
+            | SyncEvent::LocalCopy { .. } => {}
         }
     }
     std::future::pending().await

@@ -23,6 +23,20 @@ pub trait Clipboard {
     fn change_token(&mut self) -> Option<u64> {
         None
     }
+    /// True if the current clip was copied in an app the user told omnihand never
+    /// to sync from. Beats [`Clipboard::is_sensitive`]; such a clip is never sent.
+    fn ignored(&mut self) -> bool {
+        false
+    }
+    /// True if `text` (a clip without a marker) looks like a password or a secret
+    /// key. Such a clip is held back; the user may send it as normal text.
+    fn suspect(&mut self, _text: &str) -> bool {
+        false
+    }
+    /// Id of the app the current clip was copied in (never the text itself).
+    fn source_app(&self) -> Option<String> {
+        None
+    }
     /// Writes a password received from a peer, marked so that clipboard history,
     /// cloud clipboard and clipboard managers leave it alone.
     fn set_secret(&mut self, text: &str) -> anyhow::Result<()> {
@@ -53,6 +67,15 @@ impl<T: Clipboard + ?Sized> Clipboard for &mut T {
     fn is_sensitive(&mut self) -> bool {
         (**self).is_sensitive()
     }
+    fn ignored(&mut self) -> bool {
+        (**self).ignored()
+    }
+    fn suspect(&mut self, text: &str) -> bool {
+        (**self).suspect(text)
+    }
+    fn source_app(&self) -> Option<String> {
+        (**self).source_app()
+    }
 }
 
 /// In-memory clipboard for tests. Clones share the same contents.
@@ -60,6 +83,8 @@ impl<T: Clipboard + ?Sized> Clipboard for &mut T {
 pub struct MemClipboard {
     inner: Arc<Mutex<Option<String>>>,
     sensitive: Arc<std::sync::atomic::AtomicBool>,
+    ignored: Arc<std::sync::atomic::AtomicBool>,
+    suspect: Arc<std::sync::atomic::AtomicBool>,
     /// Counts every write, like the OS change counters.
     changes: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -70,11 +95,29 @@ impl MemClipboard {
         self.sensitive
             .store(on, std::sync::atomic::Ordering::SeqCst);
     }
+
+    /// Makes every clip count as copied in an ignored app (until switched off).
+    pub fn set_ignored(&self, on: bool) {
+        self.ignored.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Makes every clip count as a suspected password (until switched off).
+    pub fn set_suspect(&self, on: bool) {
+        self.suspect.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Clipboard for MemClipboard {
     fn is_sensitive(&mut self) -> bool {
         self.sensitive.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn ignored(&mut self) -> bool {
+        self.ignored.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn suspect(&mut self, _text: &str) -> bool {
+        self.suspect.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn change_token(&mut self) -> Option<u64> {
