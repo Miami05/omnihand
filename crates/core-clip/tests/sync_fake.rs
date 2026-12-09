@@ -826,6 +826,46 @@ async fn send_held_sends_it_as_normal_text() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn held_copy_later_handled_as_a_password_is_never_sent_as_normal_text() -> anyhow::Result<()>
+{
+    let clip_a = MemClipboard::default();
+    let clip_b = MemClipboard::default();
+    let (tasks, node_a, a_ctl, _b_ctl, mut events) = pair_events(
+        clip_a.clone(),
+        clip_b.clone(),
+        Control::default(),
+        Control::default(),
+        HELD_TTL,
+    )
+    .await?;
+
+    clip_a.set_suspect(true);
+    clip_a.clone().set_text(FAKE_PW)?;
+    assert_eq!(
+        next_notice(&mut events, Duration::from_millis(1500)).await,
+        Some(SyncEvent::SuspectHeld { app: None })
+    );
+    // The same text copied again, now marked as a password.
+    clip_a.set_suspect(false);
+    clip_a.set_sensitive(true);
+    clip_a.clone().set_text(FAKE_PW)?;
+    assert_eq!(
+        next_notice(&mut events, Duration::from_millis(1500)).await,
+        Some(SyncEvent::HeldCleared),
+        "the held copy is dropped"
+    );
+    a_ctl.send_modify(|c| c.request_send_held());
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        clip_b.clone().get_text()?,
+        None,
+        "nothing sent as normal text"
+    );
+    finish(tasks, node_a).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn send_held_after_expiry_sends_nothing() -> anyhow::Result<()> {
     let clip_a = MemClipboard::default();
     let clip_b = MemClipboard::default();

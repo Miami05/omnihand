@@ -180,19 +180,158 @@ fn is_ups_tracking(s: &str) -> bool {
 
 fn is_path(s: &str) -> bool {
     let b = s.as_bytes();
-    s.starts_with('/')
+    (s.starts_with('/') && all(s, |c| c.is_alphanumeric() || "/._-~+".contains(c)))
         || (b.len() >= 3
             && b[0].is_ascii_alphabetic()
             && b[1] == b':'
             && matches!(b[2], b'\\' | b'/'))
 }
 
-/// Clearly-not-a-password shapes: URLs, emails, ids, paths, versions, numbers.
+/// A lower-case host name such as `github.com` (at least one dot, a letter TLD).
+fn is_host(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    labels.len() >= 2
+        && labels.iter().all(|l| {
+            !l.is_empty()
+                && all(l, |c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'
+                })
+        })
+        && labels.last().is_some_and(|tld| {
+            (2..=24).contains(&tld.len()) && all(tld, |c| c.is_ascii_lowercase())
+        })
+}
+
+/// A host with an optional port or path, no scheme: `github.com/Miami05/omnihand`.
+fn is_host_path(s: &str) -> bool {
+    is_host(s.split(['/', ':']).next().unwrap_or(""))
+}
+
+fn is_email(s: &str) -> bool {
+    s.split_once('@').is_some_and(|(local, domain)| {
+        !local.is_empty()
+            && all(local, |c| c.is_ascii_alphanumeric() || "._%+-".contains(c))
+            && is_host(&domain.to_ascii_lowercase())
+    })
+}
+
+const FILE_EXTENSIONS: &[&str] = &[
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "txt", "md", "csv", "rtf",
+    "png", "jpg", "jpeg", "gif", "svg", "webp", "heic", "bmp", "mp3", "mp4", "mov", "wav", "zip",
+    "7z", "rar", "tar", "gz", "iso", "exe", "msi", "dmg", "pkg", "apk", "rs", "js", "ts", "py",
+    "json", "toml", "yaml", "yml", "xml", "html", "css", "sql", "sh", "ps1", "bat", "log", "ini",
+    "cfg", "conf", "eml", "msg", "ics", "vcf",
+];
+
+/// A file name with a known extension: `Rechnung_2026-12.pdf`.
+fn is_file_name(s: &str) -> bool {
+    s.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty() && FILE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+    })
+}
+
+/// A path that starts with a home or environment variable: `~/x`, `$HOME/.config`,
+/// `%APPDATA%/omnihand`.
+fn is_env_path(s: &str) -> bool {
+    let path_rest = |r: &str| r.is_empty() || r.starts_with(['/', '\\']);
+    if s.starts_with("~/") || s.starts_with("~\\") {
+        return true;
+    }
+    if let Some(rest) = s.strip_prefix('$') {
+        let n = rest
+            .chars()
+            .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
+            .count();
+        return n > 0 && path_rest(&rest[n..]);
+    }
+    if let Some(rest) = s.strip_prefix('%') {
+        return rest.split_once('%').is_some_and(|(name, after)| {
+            !name.is_empty()
+                && all(name, |c| c.is_ascii_alphanumeric() || c == '_')
+                && path_rest(after)
+        });
+    }
+    false
+}
+
+/// Characters that split ordinary words, numbers and codes.
+const WORD_SEPARATORS: &str = "-_.,:#/\\<>()[]{}+";
+
+/// One part made of words, capitals and numbers: `iPhone16Pro`, `5800X3D`, `xL`.
+/// A single lower-case letter is only allowed at the start, and never right
+/// after capitals (`Lm`), which is what random strings are full of.
+fn is_word_part(part: &str) -> bool {
+    let c: Vec<char> = part.chars().collect();
+    let mut i = 0;
+    while i < c.len() {
+        let start = i;
+        if c[i].is_ascii_digit() {
+            while i < c.len() && c[i].is_ascii_digit() {
+                i += 1;
+            }
+        } else if c[i].is_uppercase() {
+            while i < c.len() && c[i].is_uppercase() {
+                i += 1;
+            }
+            let lower = i;
+            while i < c.len() && c[i].is_lowercase() {
+                i += 1;
+            }
+            if i - lower == 1 {
+                return false;
+            }
+        } else if c[i].is_lowercase() {
+            while i < c.len() && c[i].is_lowercase() {
+                i += 1;
+            }
+            if i - start == 1 && start != 0 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Ordinary words, numbers and codes joined by separators: `Ryzen7-5800X3D`,
+/// `Vec<String>`, `Zoom-ID:8745`, `Hello,World!`.
+fn is_word_shaped(s: &str) -> bool {
+    // A closing ! . ? ends a sentence only when the text has no digit, so
+    // `Test-Pass-123!` keeps its symbol.
+    let s = match s.strip_suffix(['!', '.', '?']) {
+        Some(rest) if !rest.chars().any(|c| c.is_ascii_digit()) => rest,
+        _ => s,
+    };
+    let mut parts = s
+        .split(|c: char| WORD_SEPARATORS.contains(c))
+        .filter(|p| !p.is_empty())
+        .peekable();
+    parts.peek().is_some() && parts.all(is_word_part)
+}
+
+/// Apple's strong password shape: three groups of six letters and digits
+/// joined by `-`, with a capital and a digit (`xavgyz-7boqwe-Zymcuv`).
+fn is_apple_generated(t: &str) -> bool {
+    let groups: Vec<&str> = t.split('-').collect();
+    groups.len() == 3
+        && groups
+            .iter()
+            .all(|g| g.len() == 6 && all(g, |c| c.is_ascii_alphanumeric()))
+        && t.chars().any(|c| c.is_ascii_uppercase())
+        && t.chars().any(|c| c.is_ascii_digit())
+}
+
+/// Clearly-not-a-password shapes: URLs, emails, ids, paths, versions, numbers,
+/// host names, file names, env paths and word-like codes.
 fn on_allow_list(t: &str) -> bool {
     t.chars().any(char::is_whitespace)
         || t.contains("://")
-        || t.split_once('@')
-            .is_some_and(|(_, host)| host.contains('.'))
+        || is_email(t)
+        || is_host_path(t)
+        || is_file_name(t)
+        || is_env_path(t)
+        || is_word_shaped(t)
         || all(t, |c| c.is_ascii_digit() || "-./: ".contains(c))
         || is_uuid(t)
         || ((7..=64).contains(&t.len()) && all(t, |c| c.is_ascii_hexdigit()))
@@ -227,6 +366,9 @@ pub fn looks_like_password(t: &str) -> bool {
     // single generated token: spec 5.5 allow list.
     if t.chars().any(char::is_whitespace) {
         return false;
+    }
+    if is_apple_generated(t) {
+        return true;
     }
     if t.is_empty() || on_allow_list(t) {
         return false;
@@ -463,6 +605,47 @@ mod tests {
             "mein hund heisst bello",
         ] {
             assert!(!is_suspect(t, true), "{t}");
+        }
+    }
+
+    /// Shapes found by the final check that used to be held back.
+    #[test]
+    fn ordinary_names_codes_and_paths_stay_normal() {
+        for t in [
+            "github.com/Miami05/omnihand",
+            "MyDocument_v2.docx",
+            "Rechnung_2026-12.pdf",
+            "iPhone16Pro",
+            "Ryzen7-5800X3D",
+            "#Rust2024Edition",
+            "x86_64-pc-windows-msvc",
+            "Hello,World!",
+            "Vec<String>",
+            "$HOME/.config",
+            "%APPDATA%/omnihand",
+            "Kundennr.4711-A",
+            "Zoom-ID:8745",
+            "SKU-4711-xL",
+            "example.com:8080",
+            "~/projects/clipmesh",
+        ] {
+            assert!(!is_suspect(t, true), "{t}");
+        }
+    }
+
+    /// Generated shapes that the new allow-list rules must not let through.
+    #[test]
+    fn generated_passwords_still_suspect_after_allow_list_rules() {
+        for p in [
+            "xavgyz-7boqwe-Zymcuv", // Safari / Apple Passwords
+            "bF7-kq2Rm_xZp9wTq",    // Chrome-like with - and _
+            "aZ9kQmLp2Rt7Xw3B",     // plain mixed letters and digits
+            "k7@Qp.2xLm9vR",        // not an email
+            "/Kx9#pQ2mLr7",         // not a path
+            "Qp2xLm9vR.pdfx",       // not a known extension
+            "$wq2Lz9xR!",           // not an env path
+        ] {
+            assert!(is_suspect(p, true), "{p}");
         }
     }
 

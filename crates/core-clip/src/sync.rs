@@ -649,6 +649,14 @@ async fn send_held_copy(held: &mut Option<Held>, out: &mut Outbox<'_>) -> anyhow
     out.tx.send_clip(&item.text, false).await
 }
 
+/// The held suspect text was just handled as a password (a marker or a password
+/// app said so): it may no longer be sent as normal text.
+fn drop_held_if_same(held: &mut Option<Held>, text: &str, out: &Outbox<'_>) {
+    if held.take_if(|h| h.text == text).is_some() {
+        out.report(SyncEvent::HeldCleared);
+    }
+}
+
 /// Reads the local clipboard and sends a new copy once it is confirmed clean.
 ///
 /// Some apps write the text first and add the "sensitive" marker a moment later,
@@ -672,6 +680,7 @@ async fn send_local_change<C: Clipboard>(
         }
         Seen::Sensitive(text) => {
             *pending = None;
+            drop_held_if_same(held, &text, out);
             sensitive_copy(&text, clip.source_app(), guard, out).await
         }
         Seen::Clean(text, _) if !guard.is_new(&text) => {
@@ -696,6 +705,7 @@ async fn send_local_change<C: Clipboard>(
                     clean_copy(clip, &text, guard, held, out).await
                 }
                 Seen::Sensitive(again) => {
+                    drop_held_if_same(held, &again, out);
                     sensitive_copy(&again, clip.source_app(), guard, out).await
                 }
                 // Became an ignored app's copy during the pause: recorded and
