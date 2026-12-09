@@ -43,21 +43,53 @@ You can check the download against `SHA256SUMS.txt` in the release:
    from then on, at home or through an encrypted relay when they are apart.
 
 The menu shows each paired device (connected, nearby or not nearby), and has:
-- **Pause:** nothing is sent or received. Copies made while paused stay on that computer.
+- **Pause** and **Pause 60 s:** nothing is sent or received. Copies made while paused stay on that
+  computer. Pause 60 s ends by itself.
 - **Also sync passwords:** off by default. Passwords from a password manager are sent only when
   this is on on **both** computers. The receiving computer keeps them out of clipboard history and
   clears them after 30 seconds, and also on Quit, logout and sleep.
 - **Start at login** and **Quit**.
 
-> **Important: browser passwords are not recognised yet.** A password copied from the password
-> manager of **Edge, Chrome, Firefox or Safari**, or from a website, looks like normal text to
-> omnihand and is synced like any other copy, even with *Also sync passwords* off. Click
-> **Pause** before copying such a password. Automatic detection is planned for the next version.
+## What omnihand treats as a password
+
+With *Also sync passwords* off, a copy that looks like a password stays on the computer where you
+made it.
+
+**Caught**
+- Copies that carry a password marker: desktop password managers, and the browsers that set one
+  (Chrome, Brave, Opera and other Chromium browsers, Firefox).
+- Copies made in a password app: KeePass, KeePassXC, Bitwarden, 1Password, Enpass and Proton Pass
+  on Windows; on macOS also Apple Passwords, Keychain Access and Strongbox.
+- The password page of Edge (every Edge settings page counts).
+- A random-looking copy from a browser: one word of 8 to 64 characters that mixes letters,
+  digits and symbols, like a generated password.
+- Known keys, from any app: GitHub, GitLab, OpenAI, AWS and Slack keys, JWT tokens and private
+  keys.
+
+A copy that only looks like a password (the last two points) is held back, and omnihand tells
+you. If it was a false alarm, choose **Send held copy as normal text** in the tray menu or the
+window. The
+held copy lives in memory only, for 2 minutes, and omnihand never shows it.
+
+**Not caught**
+- A password you chose yourself, copied from a browser extension (1Password, Bitwarden and the
+  like). Extensions cannot mark their copies, and a password you made up does not look random.
+  omnihand commented on [w3c/clipboard-apis#154](https://github.com/w3c/clipboard-apis/issues/154),
+  which asks for a standard marker.
+- Copies from an app that omnihand does not know and that sets no marker.
+
+**What to do**
+- Use autofill instead of copying.
+- Copy from the desktop app of your password manager, not from its browser extension.
+- Press **Pause 60 s** (tray menu, or **Ctrl+Alt+P** on Windows, **⌘⌥P** on macOS) before you
+  copy a password. Sync resumes by itself after 60 seconds.
+- Choose **Exclude** + the app name (for the app of your last copy) in the tray menu to never sync
+  copies from that app. The window lists these under *Never sync copies from...* and lets you remove them again.
 
 ## Limits of v0.1
 
-- Passwords copied from a browser's password manager or a website are **not** recognised as
-  passwords (see above): pause sync first.
+- Passwords you chose yourself and copy from a browser extension are **not** recognised as
+  passwords (see [above](#what-omnihand-treats-as-a-password)): use Pause 60 s first.
 - One other computer at a time.
 - Text only: no images or files yet.
 - iPhone only through a Mac (Apple's Universal Clipboard). No iPhone, Android or Linux app yet.

@@ -62,6 +62,45 @@ function render(s) {
   pwLine.textContent = s.passwords_line || "";
   pwLine.classList.toggle("warn", !!s.passwords_warn);
 
+  // The last copy was made in an excluded app and not synced.
+  const skipped = $("skipped");
+  skipped.hidden = !s.skipped_note;
+  skipped.textContent = s.skipped_note || "";
+
+  // A copy that looks like a password is held back (the text is never here).
+  $("held").hidden = !s.held_suspect;
+
+  // "Never sync copies from...": app ids, set with textContent.
+  const ignored = $("ignored");
+  ignored.replaceChildren();
+  if (!s.ignore_apps || s.ignore_apps.length === 0) {
+    const li = document.createElement("li");
+    li.className = "empty";
+    li.textContent = "No apps excluded. Use \"Exclude <app>\" in the tray menu.";
+    ignored.append(li);
+  }
+  for (const id of s.ignore_apps || []) {
+    const li = document.createElement("li");
+    const name = document.createElement("span");
+    name.className = "name";
+    name.textContent = id;
+    name.title = id;
+    const b = document.createElement("button");
+    b.textContent = "Remove";
+    b.addEventListener("click", async () => {
+      try {
+        await invoke("remove_ignored", { id });
+      } catch (e) {
+        say(String(e), true);
+      }
+    });
+    li.append(name, b);
+    ignored.append(li);
+  }
+  const note = $("shortcut-note");
+  note.hidden = !s.shortcut_note;
+  note.textContent = s.shortcut_note || "";
+
   const list = $("devices");
   // Redrawn on every status change: an armed Forget stays armed across it.
   const armedNow = forgetArmed && forgetArmed.until > Date.now() ? forgetArmed.id : null;
@@ -137,6 +176,14 @@ $("passwords").addEventListener("change", async (e) => {
   e.target.checked = !on;
   try {
     await invoke("set_passwords", { on });
+  } catch (err) {
+    say(String(err), true);
+  }
+});
+
+$("send-held").addEventListener("click", async () => {
+  try {
+    await invoke("send_held");
   } catch (err) {
     say(String(err), true);
   }

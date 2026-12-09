@@ -46,6 +46,21 @@ pub struct StatusDto {
     pub pairing_detail: Option<String>,
     /// Things the user should see until they are over (see [`notices`]).
     pub notices: Vec<String>,
+    /// A copy that looks like a password is held back; the window offers
+    /// "Send held copy as normal text". Never carries the text.
+    pub held_suspect: bool,
+    /// The app of the last copy (exe name or bundle id), never text.
+    pub last_copy_app: Option<String>,
+    /// "Exclude <app>", offered for the last copy's app unless it is ignored.
+    pub exclude_label: Option<String>,
+    /// "Never sync copies from..." (app ids).
+    pub ignore_apps: Vec<String>,
+    /// "Pause 60 s" or "Paused - N s left".
+    pub pause_label: String,
+    /// Why the global shortcut does not work, if it does not.
+    pub shortcut_note: Option<String>,
+    /// The last copy was not synced because its app is excluded.
+    pub skipped_note: Option<&'static str>,
     /// Grows with every view built: the window drops a view older than the
     /// one it shows (an event and a command reply can arrive out of order).
     pub seq: u64,
@@ -110,6 +125,70 @@ pub fn held_back_text(device: Option<&str>) -> String {
     format!("Password not sent: {device} does not accept passwords")
 }
 
+/// The notification for a copy held back as a suspected password. Never
+/// carries the text, nor a preview.
+pub fn held_text() -> &'static str {
+    "Held back: looks like a password - open omnihand to send it"
+}
+
+/// Shown while the last copy was skipped because of its app (never names text).
+pub const SKIPPED_TEXT: &str = "Skipped (ignored app)";
+
+/// The menu item (and window button) that sends the held copy as normal text.
+pub const SEND_HELD_LABEL: &str = "Send held copy as normal text";
+
+/// The app's name as people know it: no `.exe`, the last part of a bundle id.
+fn friendly_app(app: &str) -> &str {
+    let app = app.trim();
+    let cut = app.len().saturating_sub(4);
+    if app.is_char_boundary(cut) && app[cut..].eq_ignore_ascii_case(".exe") && cut > 0 {
+        return &app[..cut];
+    }
+    match app.rsplit('.').next() {
+        Some(last) if !last.is_empty() => last,
+        _ => app,
+    }
+}
+
+/// "Exclude Notepad++": the menu item for the app of the last copy.
+pub fn exclude_label(app: &str) -> String {
+    format!("Exclude {}", friendly_app(app))
+}
+
+/// The app "Exclude this app" is offered for: the app of the last copy, unless
+/// it is on the ignore list already (compared without regard to case).
+pub fn exclude_offer(s: &Status) -> Option<&str> {
+    let app = s.last_copy_app.as_deref()?;
+    let listed = s.ignore_apps.iter().any(|a| a.eq_ignore_ascii_case(app));
+    (!listed).then_some(app)
+}
+
+/// "Pause 60 s", or while a timed pause runs "Paused - 42 s left".
+pub fn pause_label(s: &Status, now: Instant) -> String {
+    match s.pause_ends {
+        Some(end) => {
+            let left = end.saturating_duration_since(now);
+            let secs = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+            format!("Paused - {secs} s left")
+        }
+        None => "Pause 60 s".to_owned(),
+    }
+}
+
+/// The shortcut for "Pause 60 s", as the keys are named on this system.
+pub const fn shortcut_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "\u{2318}\u{2325}P"
+    } else {
+        "Ctrl+Alt+P"
+    }
+}
+
+/// Shown in the window when the shortcut could not be registered.
+pub fn shortcut_taken_text() -> String {
+    format!("Shortcut {} is used by another app", shortcut_name())
+}
+
 /// "<device> does not know this device any more - pair again".
 pub fn refused_text(device: &str) -> String {
     format!("{device} does not know this device any more - pair again")
@@ -165,7 +244,12 @@ impl RateLimit {
 }
 
 impl StatusDto {
-    pub fn new(s: &Status, start_error: Option<&str>, notices: Vec<String>) -> Self {
+    pub fn new(
+        s: &Status,
+        start_error: Option<&str>,
+        notices: Vec<String>,
+        shortcut_note: Option<String>,
+    ) -> Self {
         let (pairing, pairing_detail) = match &s.pairing {
             PairingState::Idle => ("idle", None),
             PairingState::Waiting => ("waiting", None),
@@ -195,6 +279,13 @@ impl StatusDto {
             pairing,
             pairing_detail,
             notices,
+            held_suspect: s.held_suspect.is_some(),
+            last_copy_app: s.last_copy_app.clone(),
+            exclude_label: exclude_offer(s).map(exclude_label),
+            ignore_apps: s.ignore_apps.clone(),
+            pause_label: pause_label(s, Instant::now()),
+            shortcut_note,
+            skipped_note: s.last_copy_ignored.then_some(SKIPPED_TEXT),
             seq: 0,
         }
     }
@@ -263,7 +354,7 @@ mod tests {
             },
         ];
         s.pairing = PairingState::Paired("Mac".into());
-        let dto = StatusDto::new(&s, None, Vec::new());
+        let dto = StatusDto::new(&s, None, Vec::new(), None);
         assert!(dto.devices[0].paired);
         assert!(!dto.devices[1].paired);
         assert_eq!(dto.devices[1].state, "nearby, not paired");
@@ -278,7 +369,7 @@ mod tests {
         s.connected = Some("Mac".into());
         s.peer_passwords = Some(true);
         assert_eq!(passwords_line(&s), None);
-        let dto = StatusDto::new(&s, None, Vec::new());
+        let dto = StatusDto::new(&s, None, Vec::new(), None);
         assert!(!dto.passwords && dto.passwords_line.is_none() && !dto.passwords_warn);
         // On on both.
         s.passwords = true;
@@ -288,7 +379,7 @@ mod tests {
         );
         // On here, off there: a warning naming the device.
         s.peer_passwords = Some(false);
-        let dto = StatusDto::new(&s, None, Vec::new());
+        let dto = StatusDto::new(&s, None, Vec::new(), None);
         assert_eq!(
             dto.passwords_line.as_deref(),
             Some("Passwords: on here, off on Mac - turn it on there too")
@@ -333,7 +424,7 @@ mod tests {
         assert!(n[0].starts_with("Not saved: passwords are off now"));
         assert_eq!(n[1], "Mac does not know this device any more - pair again");
         assert_eq!(n[2], "Password not sent: Mac does not accept passwords");
-        let dto = StatusDto::new(&s, None, n.clone());
+        let dto = StatusDto::new(&s, None, n.clone(), None);
         assert_eq!(dto.notices, n);
         // A held-back notice ends once passwords are off here or on there.
         s.passwords = true;
@@ -350,5 +441,83 @@ mod tests {
     #[test]
     fn menu_text_is_literal() {
         assert_eq!(menu_text("Tom & Jerry\u{1b}[2J\n"), "Tom && Jerry[2J");
+    }
+
+    #[test]
+    fn exclude_label_is_friendly() {
+        assert_eq!(exclude_label("notepad++.exe"), "Exclude notepad++");
+        assert_eq!(exclude_label("com.microsoft.VSCode"), "Exclude VSCode");
+        assert_eq!(exclude_label("KeePassXC.EXE"), "Exclude KeePassXC");
+        assert_eq!(exclude_label("code"), "Exclude code");
+    }
+
+    #[test]
+    fn pause_label_counts_down() {
+        let now = Instant::now();
+        let mut s = running();
+        assert_eq!(pause_label(&s, now), "Pause 60 s");
+        s.paused = true;
+        s.pause_ends = Some(now + Duration::from_secs(42));
+        assert_eq!(pause_label(&s, now), "Paused - 42 s left");
+        // Part of a second still counts as a second; never "0 s" before the end.
+        s.pause_ends = Some(now + Duration::from_millis(1500));
+        assert_eq!(pause_label(&s, now), "Paused - 2 s left");
+        // A pause set by hand has no countdown.
+        s.pause_ends = None;
+        assert_eq!(pause_label(&s, now), "Pause 60 s");
+    }
+
+    #[test]
+    fn an_ignored_copy_shows_as_skipped_until_a_newer_copy() {
+        let mut s = running();
+        let note = |s: &Status| StatusDto::new(s, None, vec![], None).skipped_note;
+        assert_eq!(note(&s), None);
+        s.last_copy_ignored = true;
+        s.last_copy_app = Some("code.exe".into());
+        assert_eq!(note(&s), Some("Skipped (ignored app)"));
+        s.last_copy_ignored = false;
+        assert_eq!(note(&s), None);
+    }
+
+    #[test]
+    fn held_notice_never_contains_text() {
+        assert_eq!(
+            held_text(),
+            "Held back: looks like a password - open omnihand to send it"
+        );
+        assert_eq!(SEND_HELD_LABEL, "Send held copy as normal text");
+    }
+
+    #[test]
+    fn the_view_names_apps_but_never_text() {
+        let mut s = running();
+        s.held_suspect = Some(core_app::engine::HeldSuspect {
+            app: Some("msedge.exe".into()),
+        });
+        s.last_copy_app = Some("notepad++.exe".into());
+        s.ignore_apps = vec!["code.exe".into()];
+        let dto = StatusDto::new(&s, None, Vec::new(), None);
+        assert!(dto.held_suspect);
+        assert_eq!(dto.last_copy_app.as_deref(), Some("notepad++.exe"));
+        assert_eq!(dto.ignore_apps, ["code.exe"]);
+        // Already ignored: no "Exclude" offer.
+        assert_eq!(
+            dto.exclude_label.as_deref(),
+            Some("Exclude notepad++"),
+            "offered for the last copy's app"
+        );
+        s.ignore_apps.push("Notepad++.exe".into());
+        assert!(
+            StatusDto::new(&s, None, Vec::new(), None)
+                .exclude_label
+                .is_none()
+        );
+        assert_eq!(exclude_offer(&s), None);
+    }
+
+    #[test]
+    fn shortcut_text_names_the_keys() {
+        let t = shortcut_taken_text();
+        assert!(t.starts_with("Shortcut ") && t.ends_with(" is used by another app"));
     }
 }

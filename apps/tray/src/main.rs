@@ -11,6 +11,11 @@
 //! first (`--quit` asks the first to quit); the engine's device lock still
 //! refuses `clipd sync` while the app runs.
 //!
+//! A copy that looks like a password is held back; the menu and the window
+//! offer to send it as normal text. The menu also has "Pause 60 s" (and the
+//! shortcut Ctrl+Alt+P / Cmd+Option+P) and "Exclude <app>", and the window
+//! lists the excluded apps. None of this ever shows the copied text.
+//!
 //! "Also sync passwords" asks for one confirmation before it turns on, shows
 //! whether the connected device has it on too, and a password held back
 //! because the other device does not accept passwords gives a short
@@ -28,13 +33,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use core_app::config;
-use core_app::engine::{self, EngineHandle, Options, Status};
+use core_app::engine::{self, EngineHandle, Options, SHORT_PAUSE, Status};
 use core_app::pair::JoinTarget;
 use lifecycle::{Lifecycle, Started};
 use serde::Serialize;
 use status::{
-    CONFIRM_TEXT, CONFIRM_TITLE, NOTICE_GAP, RateLimit, StatusDto, held_back_holds, held_back_text,
-    menu_text, notices, passwords_line, state_label,
+    CONFIRM_TEXT, CONFIRM_TITLE, NOTICE_GAP, RateLimit, SEND_HELD_LABEL, SKIPPED_TEXT, StatusDto,
+    exclude_label, exclude_offer, held_back_holds, held_back_text, held_text, menu_text, notices,
+    passwords_line, pause_label, shortcut_taken_text, state_label,
 };
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -42,6 +48,7 @@ use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::watch;
 
@@ -70,6 +77,9 @@ struct AppState {
     held_back: Mutex<Option<String>>,
     /// Pause, kept across a restart of the engine (sleep and wake).
     paused: Mutex<bool>,
+    /// A timed "Pause 60 s" that was running when the engine stopped: it ends
+    /// at its own deadline, also across sleep and wake.
+    pause_until: Mutex<Option<Instant>>,
     /// "Also sync passwords" as the engine had it after the user's last
     /// change, kept across a restart: an "off" that could not be saved must
     /// not turn back on when the engine re-reads the settings file.
@@ -81,6 +91,8 @@ struct AppState {
     notices: Mutex<RateLimit>,
     /// The "turn passwords on?" question is on screen (never two at once).
     asking: Mutex<bool>,
+    /// Why the shortcut for "Pause 60 s" is not working (shown in the window).
+    shortcut_note: Mutex<Option<String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -96,10 +108,12 @@ impl AppState {
             save_error: Mutex::new(None),
             held_back: Mutex::new(None),
             paused: Mutex::new(false),
+            pause_until: Mutex::new(None),
             passwords: Mutex::new(None),
             seq: AtomicU64::new(0),
             notices: Mutex::new(RateLimit::new(NOTICE_GAP)),
             asking: Mutex::new(false),
+            shortcut_note: Mutex::new(None),
         }
     }
 
@@ -110,6 +124,7 @@ impl AppState {
     fn start_options(&self, base: Options) -> Options {
         Options {
             paused: *lock(&self.paused),
+            pause_until: *lock(&self.pause_until),
             passwords_off: *lock(&self.passwords) == Some(false),
             ..base
         }
@@ -127,6 +142,17 @@ impl AppState {
         (started, status_rx)
     }
 
+    /// Stops the engine (`halt`: stay stopped), first noting a timed pause
+    /// that is still running, so the next engine ends it at the same moment.
+    fn stop(&self, halt: bool, limit: Duration) {
+        self.life.stop(halt, |h| {
+            *lock(&self.pause_until) = h.status().pause_ends;
+            if let Err(e) = h.shutdown(limit) {
+                eprintln!("{e:#}");
+            }
+        });
+    }
+
     /// Switches Pause. Applied to the running engine and remembered for the
     /// next start as one step, with no engine start or stop in between
     /// (Astra, review of 1b1eaf8: sleep/wake could otherwise replace the
@@ -135,7 +161,10 @@ impl AppState {
     fn toggle_pause(&self) {
         self.life.with_engine(|h| {
             let mut paused = lock(&self.paused);
-            let on = !*paused;
+            // The engine's pause is the truth: it may be a timed "Pause 60 s"
+            // the user now ends by hand (the remembered flag is only for a
+            // start with no engine).
+            let on = h.map_or(!*paused, |h| !h.status().paused);
             if let Some(h) = h {
                 h.pause(on);
             }
@@ -159,8 +188,7 @@ impl AppState {
                 // Remembered for the next start, and saved so an app restart
                 // keeps it off too.
                 *lock(&self.passwords) = Some(false);
-                let r = config::Settings { passwords: false }
-                    .save(&self.dir)
+                let r = config::Settings::update(&self.dir, |s| s.passwords = false)
                     .map_err(|e| {
                         e.context(
                             "passwords are off now, but the setting could not be saved                              (the next start may turn them on again)",
@@ -179,7 +207,12 @@ impl AppState {
         // lower number.
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let s = self.status();
-        let mut dto = StatusDto::new(&s, self.start_error().as_deref(), self.notices(&s));
+        let mut dto = StatusDto::new(
+            &s,
+            self.start_error().as_deref(),
+            self.notices(&s),
+            lock(&self.shortcut_note).clone(),
+        );
         dto.seq = seq;
         (s, dto)
     }
@@ -243,11 +276,7 @@ fn start_engine(app: &AppHandle) {
 
 /// Stops the engine (wiping a received password first). `halt`: stay stopped.
 fn stop_engine(app: &AppHandle, limit: Duration, halt: bool) {
-    app.state::<AppState>().life.stop(halt, |h| {
-        if let Err(e) = h.shutdown(limit) {
-            eprintln!("{e:#}");
-        }
-    });
+    app.state::<AppState>().stop(halt, limit);
 }
 
 /// Keeps the tray and the window up to date with the engine's status, and
@@ -255,6 +284,7 @@ fn stop_engine(app: &AppHandle, limit: Duration, halt: bool) {
 async fn forward_status(app: AppHandle, mut rx: tokio::sync::watch::Receiver<Status>) {
     // Counted per engine run (a restarted engine counts from 0 again).
     let mut held_back = rx.borrow().passwords_held_back;
+    let mut suspects = rx.borrow().suspects_held;
     loop {
         let s = rx.borrow_and_update().clone();
         let new_held_back = s.passwords_held_back != held_back;
@@ -268,9 +298,16 @@ async fn forward_status(app: AppHandle, mut rx: tokio::sync::watch::Receiver<Sta
                 *text = None;
             }
         }
+        let new_suspect = s.suspects_held != suspects;
+        suspects = s.suspects_held;
         refresh(&app);
         if new_held_back {
             notify_held_back(&app, s.held_back_by.as_deref());
+        }
+        // Only when a copy is held now: a count that moved down (a restarted
+        // engine) or a copy already sent is no news.
+        if new_suspect && s.held_suspect.is_some() {
+            notify(&app, held_text());
         }
         if rx.changed().await.is_err() {
             break;
@@ -280,6 +317,12 @@ async fn forward_status(app: AppHandle, mut rx: tokio::sync::watch::Receiver<Sta
 
 /// "Password not sent: <device> does not accept passwords", rate-limited.
 fn notify_held_back(app: &AppHandle, device: Option<&str>) {
+    notify(app, held_back_text(device));
+}
+
+/// A notification, at most one per [`NOTICE_GAP`] (shared by all kinds: the
+/// tray menu and the window keep the news for a notice that was held back).
+fn notify(app: &AppHandle, body: impl Into<String>) {
     let allowed = lock(&app.state::<AppState>().notices).allow(Instant::now());
     if !allowed {
         return;
@@ -288,7 +331,7 @@ fn notify_held_back(app: &AppHandle, device: Option<&str>) {
         .notification()
         .builder()
         .title("omnihand")
-        .body(held_back_text(device))
+        .body(body.into())
         .show();
     if let Err(e) = r {
         eprintln!("cannot show a notification: {e}");
@@ -401,6 +444,15 @@ fn build_menu(
             None::<&str>,
         )?)?;
     }
+    if s.last_copy_ignored {
+        menu.append(&MenuItem::with_id(
+            app,
+            "skipped",
+            SKIPPED_TEXT,
+            false,
+            None::<&str>,
+        )?)?;
+    }
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     if s.devices.is_empty() {
         menu.append(&MenuItem::with_id(
@@ -431,6 +483,34 @@ fn build_menu(
         s.paused,
         None::<&str>,
     )?)?;
+    // "Pause 60 s" does nothing while a pause set by hand is on.
+    menu.append(&MenuItem::with_id(
+        app,
+        "pause60",
+        pause_label(s, Instant::now()),
+        running && (!s.paused || s.pause_ends.is_some()),
+        None::<&str>,
+    )?)?;
+    if s.held_suspect.is_some() {
+        menu.append(&MenuItem::with_id(
+            app,
+            "send-held",
+            SEND_HELD_LABEL,
+            running,
+            None::<&str>,
+        )?)?;
+    }
+    // The id carries the app, so a click excludes the app the label names even
+    // if a newer copy arrived while the menu was open.
+    if let Some(a) = exclude_offer(s) {
+        menu.append(&MenuItem::with_id(
+            app,
+            format!("exclude:{a}"),
+            menu_text(&exclude_label(a)),
+            running,
+            None::<&str>,
+        )?)?;
+    }
     menu.append(&CheckMenuItem::with_id(
         app,
         "passwords",
@@ -478,6 +558,21 @@ fn on_menu(app: &AppHandle, id: &str) {
     let state = app.state::<AppState>();
     match id {
         "pause" => state.toggle_pause(),
+        "pause60" => pause_60(app),
+        "send-held" => {
+            if let Ok(h) = state.handle() {
+                h.send_held();
+            }
+        }
+        id if id.starts_with("exclude:") => {
+            if let Ok(h) = state.handle()
+                && let Err(e) = h.exclude_app(&id["exclude:".len()..])
+            {
+                eprintln!("{e:#}");
+                *lock(&state.save_error) = Some(format!("{e:#}"));
+            }
+            refresh(app);
+        }
         "passwords" => {
             // No engine (stopping for sleep): the item was enabled, so it was
             // a click on a ticked or unticked item; only "off" can apply then.
@@ -502,6 +597,40 @@ fn on_menu(app: &AppHandle, id: &str) {
         "pair" => show_window(app),
         "quit" => quit(app),
         _ => {}
+    }
+}
+
+/// "Pause 60 s": the menu item and the shortcut.
+fn pause_60(app: &AppHandle) {
+    if let Ok(h) = app.state::<AppState>().handle() {
+        h.pause_for(SHORT_PAUSE);
+    }
+    refresh(app);
+}
+
+/// The shortcut for [`pause_60`]: Ctrl+Alt+P, Cmd+Option+P on macOS.
+fn pause_shortcut() -> Shortcut {
+    let keys = if cfg!(target_os = "macos") {
+        Modifiers::SUPER | Modifiers::ALT
+    } else {
+        Modifiers::CONTROL | Modifiers::ALT
+    };
+    Shortcut::new(Some(keys), Code::KeyP)
+}
+
+/// Registers the shortcut. If another app has it, the menu item still works
+/// and the window says so.
+fn register_shortcut(app: &AppHandle) {
+    let r = app
+        .global_shortcut()
+        .on_shortcut(pause_shortcut(), |app, _shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                pause_60(app);
+            }
+        });
+    if let Err(e) = r {
+        eprintln!("cannot register the shortcut: {e}");
+        *lock(&app.state::<AppState>().shortcut_note) = Some(shortcut_taken_text());
     }
 }
 
@@ -572,6 +701,35 @@ fn set_passwords(app: AppHandle, on: bool) {
     request_passwords(&app, on);
 }
 
+/// The window's "Send held copy as normal text".
+#[tauri::command]
+fn send_held(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    state.handle()?.send_held();
+    Ok(())
+}
+
+/// The apps whose copies are never sent (app ids).
+#[tauri::command]
+fn ignore_list(state: tauri::State<'_, AppState>) -> Vec<String> {
+    state.status().ignore_apps
+}
+
+/// The window's Remove button in "Never sync copies from...".
+#[tauri::command]
+fn remove_ignored(app: AppHandle, id: String) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let h = state.handle()?;
+    let rest = h
+        .status()
+        .ignore_apps
+        .into_iter()
+        .filter(|a| !a.eq_ignore_ascii_case(&id))
+        .collect();
+    let r = h.set_ignore_apps(rest).map_err(|e| format!("{e:#}"));
+    refresh(&app);
+    r
+}
+
 #[tauri::command]
 fn cancel_pairing(state: tauri::State<'_, AppState>) {
     if let Ok(h) = state.handle() {
@@ -612,6 +770,7 @@ fn main() {
         ))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(AppState::new(dir))
         .invoke_handler(tauri::generate_handler![
             status,
@@ -619,7 +778,10 @@ fn main() {
             enter_code,
             cancel_pairing,
             forget,
-            set_passwords
+            set_passwords,
+            send_held,
+            ignore_list,
+            remove_ignored
         ])
         .setup(|app| {
             // Getting here means no other copy is running (the single-instance
@@ -642,6 +804,7 @@ fn main() {
                 .show_menu_on_left_click(true)
                 .on_menu_event(|app, event| on_menu(app, event.id().as_ref()))
                 .build(app)?;
+            register_shortcut(&handle);
             start_engine(&handle);
             let power_app = handle.clone();
             power::watch(move |sleeping| {
@@ -706,7 +869,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let settings = dir.join("settings.txt");
-        config::Settings { passwords: true }.save(&dir).unwrap();
+        config::Settings {
+            passwords: true,
+            ..Default::default()
+        }
+        .save(&dir)
+        .unwrap();
         let state = AppState::new(dir.clone());
         let (started, _rx) = state.start(test_options());
         assert!(matches!(started, Started::Yes));
@@ -728,7 +896,12 @@ mod tests {
             .life
             .stop(false, |h| h.shutdown(Duration::from_secs(10)).unwrap());
         std::fs::remove_dir_all(&settings).unwrap();
-        config::Settings { passwords: true }.save(&dir).unwrap();
+        config::Settings {
+            passwords: true,
+            ..Default::default()
+        }
+        .save(&dir)
+        .unwrap();
         *lock(&state.paused) = true;
         let (started, _rx) = state.start(test_options());
         assert!(matches!(started, Started::Yes));
@@ -741,6 +914,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Astra and Sol, review of 1349a38: a timed "Pause 60 s" must survive
+    /// sleep and wake: the new engine starts paused and ends it at the old
+    /// deadline, not early and not a full time later. One that ran out while
+    /// asleep is over.
+    #[test]
+    fn a_timed_pause_holds_across_a_restart_until_its_deadline() {
+        let dir = std::env::temp_dir().join(format!("omnihand-tray-tp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new(dir.clone());
+        assert!(matches!(state.start(test_options()).0, Started::Yes));
+        state.handle().unwrap().pause_for(Duration::from_secs(3));
+        let ends = state.status().pause_ends.expect("timed pause is running");
+        // Sleep: the engine stops with the pause still running.
+        state.stop(false, Duration::from_secs(10));
+        assert_eq!(*lock(&state.pause_until), Some(ends));
+        // Wake before the deadline: paused from the first moment, same end.
+        assert!(matches!(state.start(test_options()).0, Started::Yes));
+        let s = state.status();
+        assert!(s.paused, "still paused after the wake");
+        assert_eq!(s.pause_ends, Some(ends), "the old deadline, not a new one");
+        // Sleep again, past the deadline: no pause any more.
+        state.stop(false, Duration::from_secs(10));
+        std::thread::sleep(
+            ends.saturating_duration_since(Instant::now()) + Duration::from_millis(50),
+        );
+        assert!(matches!(state.start(test_options()).0, Started::Yes));
+        let s = state.status();
+        assert!(
+            !s.paused && s.pause_ends.is_none(),
+            "it ran out while asleep"
+        );
+        state.stop(true, Duration::from_secs(10));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Astra, review of 1b1eaf8: Pause and "passwords off" are applied and
     /// remembered as one step, also while the engine is stopped (asleep) or
     /// being stopped, so the next engine always starts with the user's last
@@ -750,7 +959,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("omnihand-tray-life-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        config::Settings { passwords: true }.save(&dir).unwrap();
+        config::Settings {
+            passwords: true,
+            ..Default::default()
+        }
+        .save(&dir)
+        .unwrap();
         let state = std::sync::Arc::new(AppState::new(dir.clone()));
         assert!(matches!(state.start(test_options()).0, Started::Yes));
         state.toggle_pause();

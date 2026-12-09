@@ -126,7 +126,7 @@ numbers. Older plans and release notes use the old numbers.*
 | # | What | Status |
 |---|---|---|
 | 2i | **Different networks:** sync works when the devices are on different networks, through the encrypted n0 relay | ✅ **Passed 2026-12-08** with v0.1.1: Mac on a phone hotspot, Windows on home Wi-Fi, copies in both directions |
-| 2f | **Browser passwords:** recognise passwords copied from the password managers of Edge, Chrome, Firefox and Safari, and from websites. Plan: `plans/2026-12-01-phase2d-tray-app.md`, "Next after v0.1" | next |
+| 2f | **Browser passwords:** recognise passwords copied from the password managers of Edge, Chrome, Firefox and Safari, and from websites. Spec: `specs/2026-12-08-2f-password-detection-design.md`; plan: `plans/2026-12-08-2f-password-detection.md` | **in progress** (branch `2f-password-detection`; docs written, owner live checks open) |
 | 2g | **Several devices at once:** more than one paired device in a live session (today a third device waits) | after 2f |
 | 2h | **Images** in the clipboard | after 2g |
 

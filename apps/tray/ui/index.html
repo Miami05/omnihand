@@ -12,6 +12,13 @@
     <span id="headline">Starting...</span>
   </header>
   <ul id="notices" class="notices" aria-live="polite" hidden></ul>
+  <p id="skipped" class="hint" aria-live="polite" hidden></p>
+
+  <section id="held" hidden>
+    <h2>Held back</h2>
+    <p class="hint">A copy that looks like a password was not sent. Not a password?</p>
+    <button id="send-held" class="primary">Send held copy as normal text</button>
+  </section>
 
   <section>
     <h2>Pair a new device</h2>
@@ -58,6 +65,12 @@
       Also sync passwords
     </label>
     <p id="passwords-line" class="hint" aria-live="polite" hidden></p>
+  </section>
+
+  <section>
+    <h2>Never sync copies from...</h2>
+    <ul id="ignored" class="devices"></ul>
+    <p id="shortcut-note" class="hint warn" aria-live="polite" hidden></p>
   </section>
 
   <section>

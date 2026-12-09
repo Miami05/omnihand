@@ -20,7 +20,7 @@ use core_net::{Accepted, CLIP_ALPN, ClipRx, ClipTx, Node, PAIR_ALPN, Paired};
 use iroh::{EndpointAddr, EndpointId};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::clipboard::SystemClipboard;
+use crate::clipboard::{IgnoreList, SystemClipboard};
 use crate::pair::{self, JoinTarget};
 use crate::{config, printable};
 
@@ -49,13 +49,44 @@ pub struct Status {
     pub devices: Vec<DeviceStatus>,
     /// Pause is on: nothing is sent or applied.
     pub paused: bool,
+    /// The pause ends by itself at this moment ([`EngineHandle::pause_for`]);
+    /// `None` when there is no pause or the user set it by hand.
+    pub pause_ends: Option<std::time::Instant>,
+    /// A copy that looks like a password is held back, waiting for the user to
+    /// send it as normal text ([`EngineHandle::send_held`]). Names the app
+    /// only: the text itself is never put in the status.
+    pub held_suspect: Option<HeldSuspect>,
+    /// Counts every copy held back as a suspect (copying the same text again
+    /// counts again), so the app can tell a new one from the one it knows.
+    pub suspects_held: u64,
+    /// Counts the copies skipped because they were made in an ignored app.
+    pub ignored_copies: u64,
+    /// The last local copy was skipped because of its app ("Skipped (ignored
+    /// app)"); a newer copy made elsewhere clears it.
+    pub last_copy_ignored: bool,
+    /// The app the last local copy was made in (exe name or bundle id), if
+    /// known: what "Exclude this app" offers. Never text.
+    pub last_copy_app: Option<String>,
     /// "Also sync passwords" is on.
     pub passwords: bool,
+    /// Apps whose copies are never sent ("Never sync copies from..."), as
+    /// saved in the settings. App ids only.
+    pub ignore_apps: Vec<String>,
     /// Where the engine is in its life.
     pub phase: Phase,
     /// The pairing in progress or just finished.
     pub pairing: PairingState,
 }
+
+/// A held-back copy that looks like a password. Deliberately has no text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldSuspect {
+    /// The app it was copied in (exe name or bundle id), if known.
+    pub app: Option<String>,
+}
+
+/// How long "Pause 60 s" pauses.
+pub const SHORT_PAUSE: Duration = Duration::from_secs(60);
 
 /// Where the engine is in its life.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -140,6 +171,10 @@ pub struct Options {
     pub poll: Duration,
     /// Start paused (the app keeps Pause across a restart: sleep and wake).
     pub paused: bool,
+    /// Start paused until this moment (a timed "Pause 60 s" that was running
+    /// when the app stopped for sleep). Ignored once past, and while
+    /// [`Options::paused`] is on (a pause by hand has no end).
+    pub pause_until: Option<std::time::Instant>,
     /// Start with passwords off whatever the settings file says: the user's
     /// live choice, kept by the app across a restart, also when turning them
     /// off could not be saved. Turning them on later still saves as usual.
@@ -159,6 +194,7 @@ impl Options {
             host_window: pair::HOST_WINDOW,
             poll: DEFAULT_POLL,
             paused: false,
+            pause_until: None,
             passwords_off: false,
         }
     }
@@ -210,6 +246,9 @@ enum Cmd {
     Host(oneshot::Sender<anyhow::Result<HostPairing>>),
     Join(JoinTarget, String, oneshot::Sender<anyhow::Result<Paired>>),
     CancelPairing,
+    /// Ends the timed pause of this generation at the given moment (the one
+    /// the status shows, so a late-running engine does not stretch it).
+    PauseFor(u64, std::time::Instant),
     Addr(oneshot::Sender<EndpointAddr>),
     AddAddr(EndpointAddr),
 }
@@ -225,6 +264,32 @@ struct Shared {
     /// Where every pairing of this engine is stored (one store, so a late
     /// rollback of a cancelled attempt cannot undo a newer one).
     store: Arc<pair::FileStore>,
+    /// The ignore list the clipboard reads (see [`SystemClipboard::open_with`]).
+    ignore: IgnoreList,
+    /// Serialises "save the ignore list, then apply it", so two edits at once
+    /// cannot leave the running list different from the saved one.
+    ignore_edit: Mutex<()>,
+    /// Counts every change of the pause (by hand, timed, or a timed one ending).
+    /// A timed pause ends only if nothing changed the pause since it began, so
+    /// it never ends one the user set by hand.
+    pause_gen: Mutex<u64>,
+}
+
+impl Shared {
+    /// Ends the timed pause of generation `gen_`, if nothing changed the pause
+    /// since (see [`Shared::pause_gen`]).
+    fn end_timed_pause(&self, gen_: u64) {
+        let mut current = self.pause_gen.lock().unwrap_or_else(|p| p.into_inner());
+        if *current != gen_ || self.status.borrow().pause_ends.is_none() {
+            return;
+        }
+        *current = current.wrapping_add(1);
+        self.ctl.send_modify(|c| c.set_paused(false));
+        self.status.send_modify(|s| {
+            s.paused = false;
+            s.pause_ends = None;
+        });
+    }
 }
 
 struct Inner {
@@ -248,7 +313,7 @@ pub fn start(
     dir: PathBuf,
     opts: Options,
 ) -> anyhow::Result<(EngineHandle, watch::Receiver<Status>)> {
-    start_with(dir, opts, SystemClipboard::open)
+    start_inner(dir, opts, SystemClipboard::open_with)
 }
 
 /// Like [`start`], with any clipboard (`open` runs on the engine thread).
@@ -261,27 +326,55 @@ where
     C: EngineClipboard + 'static,
     F: FnOnce() -> anyhow::Result<C> + Send + 'static,
 {
+    start_inner(dir, opts, move |_ignore| open())
+}
+
+/// [`start_with`], where `open` also gets the ignore list the engine keeps
+/// up to date.
+fn start_inner<C, F>(
+    dir: PathBuf,
+    opts: Options,
+    open: F,
+) -> anyhow::Result<(EngineHandle, watch::Receiver<Status>)>
+where
+    C: EngineClipboard + 'static,
+    F: FnOnce(IgnoreList) -> anyhow::Result<C> + Send + 'static,
+{
     let lock = config::lock(&dir)?;
     // Pairings a crashed run left unconfirmed: never trusted, dropped now
     // (only the engine holding the lock has pairings in flight).
     if let Err(e) = pair::FileStore::drop_stale(&dir) {
         eprintln!("{e:#}");
     }
+    // Pairing only (`clipd pair`) never touches the clipboard, so a damaged
+    // settings file must not stop it.
+    let settings = if opts.sync || opts.passwords.is_none() {
+        config::Settings::load(&dir)?
+    } else {
+        config::Settings::default()
+    };
     let passwords = !opts.passwords_off
         && match opts.passwords {
             Some(on) => on,
-            None => config::Settings::load(&dir)?.passwords,
+            None => settings.passwords,
         };
+    let ignore: IgnoreList = Arc::new(std::sync::RwLock::new(settings.ignore_apps.clone()));
     // Pause and passwords hold from the first moment, before the engine runs.
     let mut control = Control {
         passwords,
         ..Control::default()
     };
-    control.set_paused(opts.paused);
+    // A timed pause that is still running holds from the first moment too.
+    let timed = opts
+        .pause_until
+        .filter(|ends| !opts.paused && *ends > std::time::Instant::now());
+    control.set_paused(opts.paused || timed.is_some());
     let (ctl, _) = watch::channel(control);
     let (status, status_rx) = watch::channel(Status {
         passwords,
-        paused: opts.paused,
+        ignore_apps: settings.ignore_apps,
+        paused: opts.paused || timed.is_some(),
+        pause_ends: timed,
         ..Status::default()
     });
     let (paired_rev, _) = watch::channel(0);
@@ -293,8 +386,15 @@ where
         status,
         store,
         paired_rev,
+        ignore: ignore.clone(),
+        ignore_edit: Mutex::new(()),
+        pause_gen: Mutex::new(0),
     });
     let (cmd, cmd_rx) = mpsc::unbounded_channel();
+    if let Some(ends) = timed {
+        // The timer of generation 0 (nothing has changed the pause yet).
+        let _ = cmd.send(Cmd::PauseFor(0, ends));
+    }
     let (stop, stop_rx) = watch::channel(false);
     let (done_tx, done) = watch::channel(None);
     let engine_shared = shared.clone();
@@ -307,7 +407,7 @@ where
                 .build()
             {
                 Ok(rt) => {
-                    let r = rt.block_on(run(&engine_shared, open, cmd_rx, stop_rx));
+                    let r = rt.block_on(run(&engine_shared, move || open(ignore), cmd_rx, stop_rx));
                     rt.shutdown_timeout(Duration::from_secs(1));
                     r
                 }
@@ -362,8 +462,53 @@ impl EngineHandle {
     /// Pause on: nothing is sent or applied, in either direction; copies made
     /// meanwhile are not sent after resuming.
     pub fn pause(&self, on: bool) {
-        self.shared().ctl.send_modify(|c| c.set_paused(on));
-        self.shared().status.send_modify(|s| s.paused = on);
+        let shared = self.shared();
+        let mut gen_ = shared.pause_gen.lock().unwrap_or_else(|p| p.into_inner());
+        // By hand: ends any timed pause's claim on the pause.
+        *gen_ = gen_.wrapping_add(1);
+        shared.ctl.send_modify(|c| c.set_paused(on));
+        shared.status.send_modify(|s| {
+            s.paused = on;
+            s.pause_ends = None;
+        });
+    }
+
+    /// Pauses for `d` ("Pause 60 s", see [`SHORT_PAUSE`]), then resumes by
+    /// itself. Does nothing while a pause set by hand is on. Called again
+    /// during a timed pause, it starts the time over. If the user pauses or
+    /// resumes by hand meanwhile, the timer no longer does anything.
+    pub fn pause_for(&self, d: Duration) {
+        let shared = self.shared();
+        let mut gen_ = shared.pause_gen.lock().unwrap_or_else(|p| p.into_inner());
+        {
+            let s = shared.status.borrow();
+            if s.paused && s.pause_ends.is_none() {
+                return; // paused by hand: stays so
+            }
+        }
+        *gen_ = gen_.wrapping_add(1);
+        shared.ctl.send_modify(|c| c.set_paused(true));
+        let ends = std::time::Instant::now() + d;
+        shared.status.send_modify(|s| {
+            s.paused = true;
+            s.pause_ends = Some(ends);
+        });
+        if self.send(Cmd::PauseFor(*gen_, ends)).is_err() {
+            // No engine to run the timer: do not leave the app paused forever.
+            *gen_ = gen_.wrapping_add(1);
+            shared.ctl.send_modify(|c| c.set_paused(false));
+            shared.status.send_modify(|s| {
+                s.paused = false;
+                s.pause_ends = None;
+            });
+        }
+    }
+
+    /// Sends the held-back copy that looks like a password, as normal text
+    /// (the user said "not a password"). The text held at that moment is sent,
+    /// never a newer clipboard; nothing is sent once it has expired.
+    pub fn send_held(&self) {
+        self.shared().ctl.send_modify(|c| c.request_send_held());
     }
 
     /// "Also sync passwords". The peer learns it at once; off clears a received
@@ -383,20 +528,53 @@ impl EngineHandle {
             apply();
         }
         if self.shared().opts.passwords.is_none() {
-            config::Settings { passwords: on }
-                .save(&self.shared().dir)
-                .map_err(|e| {
-                    e.context(if on {
-                        "passwords stay off: the setting could not be saved"
-                    } else {
-                        "passwords are off now, but the setting could not be saved \
+            config::Settings::update(&self.shared().dir, |s| s.passwords = on).map_err(|e| {
+                e.context(if on {
+                    "passwords stay off: the setting could not be saved"
+                } else {
+                    "passwords are off now, but the setting could not be saved \
                          (the next start may turn them on again)"
-                    })
-                })?;
+                })
+            })?;
         }
         if on {
             apply();
         }
+        Ok(())
+    }
+
+    /// Replaces the ignore list ("Never sync copies from..."): copies made in
+    /// these apps (exe names / bundle ids) are never sent. Ids are cleaned
+    /// (trimmed, de-duplicated without regard to case; empty ones and ones with
+    /// a line break dropped). Saved first, then applied: if saving fails the
+    /// running list is unchanged. Keeps the "Also sync passwords" setting.
+    pub fn set_ignore_apps(&self, apps: Vec<String>) -> anyhow::Result<()> {
+        let apps = config::clean_app_ids(apps);
+        self.edit_ignore(|list| *list = apps)
+    }
+
+    /// Adds one app to the ignore list ("Exclude this app"). Saved first, then
+    /// applied. Does nothing if it is in the list already.
+    pub fn exclude_app(&self, id: &str) -> anyhow::Result<()> {
+        let id = id.to_owned();
+        self.edit_ignore(|list| {
+            list.push(id);
+            *list = config::clean_app_ids(&*list);
+        })
+    }
+
+    /// Changes the saved ignore list, then the running one and the status.
+    fn edit_ignore(&self, change: impl FnOnce(&mut Vec<String>)) -> anyhow::Result<()> {
+        let shared = self.shared();
+        let _edit = shared.ignore_edit.lock().unwrap_or_else(|p| p.into_inner());
+        let list = config::Settings::update(&shared.dir, |s| {
+            change(&mut s.ignore_apps);
+            s.ignore_apps = config::clean_app_ids(&s.ignore_apps);
+            s.ignore_apps.clone()
+        })
+        .map_err(|e| e.context("the ignore list could not be saved"))?;
+        *shared.ignore.write().unwrap_or_else(|p| p.into_inner()) = list.clone();
+        shared.status.send_modify(|s| s.ignore_apps = list);
         Ok(())
     }
 
@@ -688,6 +866,13 @@ async fn commands(
                 let _ = reply.send(node.addr());
             }
             Cmd::AddAddr(addr) => node.add_addr(addr),
+            Cmd::PauseFor(gen_, ends) => {
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(ends)).await;
+                    shared.end_timed_pause(gen_);
+                });
+            }
             Cmd::CancelPairing => {
                 pairing.cancel().await;
                 *host_inbox.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -767,6 +952,8 @@ async fn commands(
 
 /// Nobody is connected any more.
 fn clear_connected(s: &mut Status) {
+    // A held copy lives in the session, so it goes with it.
+    s.held_suspect = None;
     s.connected = None;
     s.connected_id = None;
     s.peer_passwords = None;
@@ -1130,6 +1317,20 @@ async fn report_events(
             SyncEvent::PasswordHeldBack => status.send_modify(|s| {
                 s.passwords_held_back = s.passwords_held_back.wrapping_add(1);
                 s.held_back_by = Some(peer.to_owned());
+            }),
+            SyncEvent::SuspectHeld { app } => status.send_modify(|s| {
+                s.suspects_held = s.suspects_held.wrapping_add(1);
+                s.held_suspect = Some(HeldSuspect { app });
+            }),
+            SyncEvent::HeldCleared => status.send_modify(|s| s.held_suspect = None),
+            SyncEvent::CopyIgnored { app } => status.send_modify(|s| {
+                s.ignored_copies = s.ignored_copies.wrapping_add(1);
+                s.last_copy_ignored = true;
+                s.last_copy_app = app;
+            }),
+            SyncEvent::LocalCopy { app } => status.send_modify(|s| {
+                s.last_copy_ignored = false;
+                s.last_copy_app = app;
             }),
         }
     }

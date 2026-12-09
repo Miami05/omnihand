@@ -19,6 +19,8 @@ use tokio::sync::watch;
 struct TestClip {
     mem: MemClipboard,
     secret: Arc<Mutex<Option<String>>>,
+    /// The app the current copy "was made in".
+    app: Arc<Mutex<Option<String>>>,
 }
 
 impl Clipboard for TestClip {
@@ -31,6 +33,15 @@ impl Clipboard for TestClip {
     }
     fn is_sensitive(&mut self) -> bool {
         self.mem.is_sensitive()
+    }
+    fn ignored(&mut self) -> bool {
+        self.mem.ignored()
+    }
+    fn suspect(&mut self, text: &str) -> bool {
+        self.mem.suspect(text)
+    }
+    fn source_app(&self) -> Option<String> {
+        self.app.lock().unwrap().clone()
     }
     fn set_secret(&mut self, text: &str) -> anyhow::Result<()> {
         self.mem.set_secret(text)?;
@@ -94,6 +105,7 @@ fn options(name: &str) -> Options {
         host_window: Duration::from_secs(60),
         poll: Duration::from_millis(50),
         paused: false,
+        pause_until: None,
         passwords_off: false,
     }
 }
@@ -683,7 +695,11 @@ async fn passwords_off_when_save_fails() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn restart_keeps_live_pause_and_passwords_off() -> anyhow::Result<()> {
     let dir = fresh_dir("restart-live");
-    config::Settings { passwords: true }.save(&dir)?;
+    config::Settings {
+        passwords: true,
+        ..Default::default()
+    }
+    .save(&dir)?;
     let first = start_dev(dir.clone(), options("restart-live"), TestClip::default())?;
     assert!(first.handle.status().passwords, "on from the file");
     break_settings(&dir);
@@ -691,7 +707,11 @@ async fn restart_keeps_live_pause_and_passwords_off() -> anyhow::Result<()> {
     first.handle.stop().await.map_err(anyhow::Error::msg)?;
     // The file still says on.
     std::fs::remove_dir_all(dir.join("settings.txt"))?;
-    config::Settings { passwords: true }.save(&dir)?;
+    config::Settings {
+        passwords: true,
+        ..Default::default()
+    }
+    .save(&dir)?;
     let opts = Options {
         paused: true,
         passwords_off: true,
@@ -869,5 +889,280 @@ async fn a_session_ended_by_a_repair_comes_back_after_cancel() -> anyhow::Result
     assert!(connected(&mut d, &mut l).await);
     drop(code);
     stop(&[&d, &l]);
+    Ok(())
+}
+
+/// 2f: "Exclude this app" is saved, shown in the status, and survives a change
+/// of "Also sync passwords" (both live in settings.txt).
+#[tokio::test(flavor = "multi_thread")]
+async fn exclude_app_is_saved_and_shown() -> anyhow::Result<()> {
+    let a = dev("exclude-a")?;
+    assert!(a.handle.status().ignore_apps.is_empty());
+    a.handle.exclude_app("code.exe")?;
+    assert_eq!(a.handle.status().ignore_apps, vec!["code.exe".to_owned()]);
+    assert_eq!(
+        config::Settings::load(&a.dir)?.ignore_apps,
+        vec!["code.exe".to_owned()]
+    );
+    // Twice (any case) is still once.
+    a.handle.exclude_app("CODE.exe")?;
+    assert_eq!(a.handle.status().ignore_apps.len(), 1);
+    a.handle.set_passwords(true)?;
+    let saved = config::Settings::load(&a.dir)?;
+    assert!(saved.passwords, "passwords saved");
+    assert_eq!(saved.ignore_apps, vec!["code.exe".to_owned()], "list kept");
+    assert_eq!(a.handle.status().ignore_apps, vec!["code.exe".to_owned()]);
+    // Replacing the list keeps passwords; ids are cleaned.
+    a.handle.set_ignore_apps(vec![
+        " notepad++.exe ".into(),
+        "".into(),
+        "Notepad++.exe".into(),
+    ])?;
+    let saved = config::Settings::load(&a.dir)?;
+    assert!(saved.passwords);
+    assert_eq!(saved.ignore_apps, vec!["notepad++.exe".to_owned()]);
+    assert_eq!(a.handle.status().ignore_apps, saved.ignore_apps);
+    // A save that fails changes nothing.
+    break_settings(&a.dir);
+    assert!(a.handle.exclude_app("other.exe").is_err());
+    assert_eq!(
+        a.handle.status().ignore_apps,
+        vec!["notepad++.exe".to_owned()]
+    );
+    stop(&[&a]);
+    Ok(())
+}
+
+/// The list in the settings file is what a new engine starts with.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ignore_list_is_loaded_at_start() -> anyhow::Result<()> {
+    let dir = fresh_dir("ignore-start");
+    config::Settings {
+        passwords: false,
+        ignore_apps: vec!["code.exe".into()],
+    }
+    .save(&dir)?;
+    let a = start_dev(dir, options("ignore-start"), TestClip::default())?;
+    assert_eq!(a.handle.status().ignore_apps, vec!["code.exe".to_owned()]);
+    stop(&[&a]);
+    Ok(())
+}
+
+/// 2f Task 5: "Pause 60 s" with a short time. (The engine runs on its own
+/// thread and runtime, so tokio's paused test clock cannot drive its timer.)
+#[tokio::test(flavor = "multi_thread")]
+async fn timed_pause_ends_by_itself() -> anyhow::Result<()> {
+    let mut a = dev("tpause-a")?;
+    a.handle.pause_for(Duration::from_millis(400));
+    let s = a.handle.status();
+    assert!(s.paused && s.pause_ends.is_some(), "paused, with an end");
+    assert!(
+        wait_status(&mut a, 5, |s| !s.paused && s.pause_ends.is_none()).await,
+        "resumes by itself"
+    );
+    // Pause really was on in the loop: a second timed pause works the same.
+    a.handle.pause_for(Duration::from_millis(200));
+    assert!(wait_status(&mut a, 5, |s| !s.paused).await);
+    stop(&[&a]);
+    Ok(())
+}
+
+/// The pause ends at the moment the status advertises, even when the engine is
+/// slow to start (here: its clipboard opens late), not a full time after that.
+#[tokio::test(flavor = "multi_thread")]
+async fn timed_pause_ends_at_the_published_deadline() -> anyhow::Result<()> {
+    let dir = fresh_dir("tpause-late");
+    let clip = TestClip::default();
+    let c = clip.clone();
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let (handle, _status) = engine::start_with(dir.clone(), options("tpause-late"), move || {
+        let _ = gate.recv(); // the engine is stuck here until released
+        Ok(c)
+    })?;
+    handle.pause_for(Duration::from_millis(1000));
+    assert!(handle.status().paused && handle.status().pause_ends.is_some());
+    // The deadline passes while the engine is still starting.
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert!(handle.status().paused, "nothing can end it yet");
+    release.send(()).unwrap();
+    // Once the engine runs it must end the pause at once, not start another
+    // full second (the old behaviour).
+    let mut ended = false;
+    for _ in 0..25 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if !handle.status().paused {
+            ended = true;
+            break;
+        }
+    }
+    assert!(ended, "ended at its deadline, not a full time later");
+    handle.shutdown(Duration::from_secs(10))?;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// A timed pause handed to a new engine (the app restarts it after sleep)
+/// holds from the first moment, ends at the given deadline, and is not started
+/// at all once that is past or when the pause is on by hand.
+#[tokio::test(flavor = "multi_thread")]
+async fn timed_pause_carries_over_to_a_new_engine() -> anyhow::Result<()> {
+    let ends = std::time::Instant::now() + Duration::from_millis(900);
+    let opts = Options {
+        pause_until: Some(ends),
+        ..options("tpause-carry")
+    };
+    let mut a = start_dev(fresh_dir("tpause-carry"), opts, TestClip::default())?;
+    let s = a.status.borrow().clone();
+    assert!(s.paused, "paused from the first moment");
+    assert_eq!(s.pause_ends, Some(ends));
+    assert!(
+        wait_status(&mut a, 5, |s| !s.paused && s.pause_ends.is_none()).await,
+        "ends by itself at the deadline"
+    );
+    stop(&[&a]);
+    // A deadline in the past is no pause.
+    let past = Options {
+        pause_until: Some(std::time::Instant::now() - Duration::from_millis(1)),
+        ..options("tpause-past")
+    };
+    let b = start_dev(fresh_dir("tpause-past"), past, TestClip::default())?;
+    assert!(!b.status.borrow().paused);
+    stop(&[&b]);
+    // A pause by hand has no end: the timer is ignored.
+    let manual = Options {
+        paused: true,
+        pause_until: Some(std::time::Instant::now() + Duration::from_millis(300)),
+        ..options("tpause-manual-carry")
+    };
+    let c = start_dev(
+        fresh_dir("tpause-manual-carry"),
+        manual,
+        TestClip::default(),
+    )?;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let s = c.status.borrow().clone();
+    assert!(s.paused && s.pause_ends.is_none(), "stays paused by hand");
+    stop(&[&c]);
+    Ok(())
+}
+
+/// Review focus 4: the timer never ends a pause the user set by hand, and never
+/// leaves the app paused forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn timed_pause_never_ends_a_manual_pause() -> anyhow::Result<()> {
+    let a = dev("tpause-manual")?;
+    // Manual pause first: the timed one does nothing.
+    a.handle.pause(true);
+    a.handle.pause_for(Duration::from_millis(300));
+    assert!(a.handle.status().pause_ends.is_none(), "stays manual");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(a.handle.status().paused, "still paused");
+    // Timed pause, then the user pauses by hand: it becomes a manual pause.
+    a.handle.pause(false);
+    a.handle.pause_for(Duration::from_millis(300));
+    a.handle.pause(true);
+    assert!(a.handle.status().pause_ends.is_none());
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(a.handle.status().paused, "the timer did not end it");
+    stop(&[&a]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_resume_during_timed_pause_stays_resumed() -> anyhow::Result<()> {
+    let a = dev("tpause-resume")?;
+    a.handle.pause_for(Duration::from_millis(600));
+    a.handle.pause(false);
+    assert!(!a.handle.status().paused);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    a.handle.pause(true); // by hand, while the old timer still runs
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(a.handle.status().paused, "the old timer must not resume it");
+    // And turning it off by hand is final, too.
+    a.handle.pause(false);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!a.handle.status().paused);
+    stop(&[&a]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn timed_pause_again_starts_the_time_over() -> anyhow::Result<()> {
+    let mut a = dev("tpause-again")?;
+    a.handle.pause_for(Duration::from_millis(700));
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    a.handle.pause_for(Duration::from_millis(700));
+    // The first timer ran out at 700 ms: it must not have ended the pause.
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert!(a.handle.status().paused, "the new time runs, not the old");
+    assert!(wait_status(&mut a, 5, |s| !s.paused).await);
+    stop(&[&a]);
+    Ok(())
+}
+
+/// A held suspect copy shows in the status by app only, "send held" sends it as
+/// normal text and clears it, and the text never appears in the status.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_suspect_and_last_app_show_in_status() -> anyhow::Result<()> {
+    const SECRET: &str = "k7#Qp!2xLm9vR";
+    let mut a = dev("held-a")?;
+    let mut b = dev("held-b")?;
+    pair(&a, &b).await?;
+    assert!(connected(&mut a, &mut b).await);
+    *a.clip.app.lock().unwrap() = Some("msedge.exe".to_owned());
+    a.clip.mem.set_suspect(true);
+    a.clip.copy(SECRET);
+    assert!(
+        wait_status(&mut a, 10, |s| s
+            .held_suspect
+            .as_ref()
+            .is_some_and(|h| h.app.as_deref() == Some("msedge.exe")))
+        .await,
+        "held, naming the app"
+    );
+    let s = a.handle.status();
+    assert_eq!(s.last_copy_app.as_deref(), Some("msedge.exe"));
+    assert_eq!(s.suspects_held, 1);
+    assert!(
+        !format!("{s:?}").contains(SECRET),
+        "the held text is never in the status"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_ne!(b.clip.text().as_deref(), Some(SECRET), "not sent");
+    // "Not a password, send it".
+    a.handle.send_held();
+    assert!(wait_clip(&b.clip, SECRET).await, "sent as normal text");
+    assert!(
+        wait_status(&mut a, 10, |s| s.held_suspect.is_none()).await,
+        "cleared once sent"
+    );
+    // Copying it again holds it again and counts again.
+    a.clip.copy("something else");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    a.clip.copy(SECRET);
+    assert!(wait_status(&mut a, 10, |s| s.suspects_held >= 3).await);
+    // An ignored app is counted and named, never sent.
+    a.clip.mem.set_suspect(false);
+    a.clip.mem.set_ignored(true);
+    *a.clip.app.lock().unwrap() = Some("code.exe".to_owned());
+    a.clip.copy("ignored copy");
+    assert!(
+        wait_status(&mut a, 10, |s| s.ignored_copies == 1
+            && s.last_copy_app.as_deref() == Some("code.exe"))
+        .await
+    );
+    assert!(a.status.borrow().last_copy_ignored, "shown as skipped");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_ne!(b.clip.text().as_deref(), Some("ignored copy"));
+    // A newer copy made in an app that is not excluded clears the note.
+    a.clip.mem.set_ignored(false);
+    *a.clip.app.lock().unwrap() = Some("notepad.exe".to_owned());
+    a.clip.copy("a normal copy");
+    assert!(wait_clip(&b.clip, "a normal copy").await);
+    assert!(
+        wait_status(&mut a, 10, |s| !s.last_copy_ignored).await,
+        "a newer copy clears the skipped note"
+    );
+    stop(&[&a, &b]);
     Ok(())
 }
