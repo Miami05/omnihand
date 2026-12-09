@@ -14,6 +14,14 @@ kept out of clipboard history and cleared from the clipboard after 30 seconds.";
 /// The shortest gap between two "password not sent" notifications.
 pub const NOTICE_GAP: Duration = Duration::from_secs(60);
 
+/// The shortest gap between two "Held back: looks like a password"
+/// notifications. Short, because each one is a new copy the user just made;
+/// it only stops a burst of copies from stacking up notifications.
+pub const SUSPECT_NOTICE_GAP: Duration = Duration::from_secs(5);
+
+/// Under "Send held copy as normal text" while paused: nothing is sent then.
+pub const HELD_PAUSED_TEXT: &str = "Paused - the held copy can be sent after the pause";
+
 /// One device line for the window.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct DeviceDto {
@@ -57,6 +65,8 @@ pub struct StatusDto {
     pub ignore_apps: Vec<String>,
     /// "Pause 60 s" or "Paused - N s left".
     pub pause_label: String,
+    /// "Paused - N s left" while a timed pause runs (the window shows it).
+    pub pause_left: Option<String>,
     /// Why the global shortcut does not work, if it does not.
     pub shortcut_note: Option<String>,
     /// The last copy was not synced because its app is excluded.
@@ -178,9 +188,9 @@ pub fn pause_label(s: &Status, now: Instant) -> String {
 /// The shortcut for "Pause 60 s", as the keys are named on this system.
 pub const fn shortcut_name() -> &'static str {
     if cfg!(target_os = "macos") {
-        "\u{2318}\u{2325}P"
+        "\u{2318}\u{21e7}\u{2325}P"
     } else {
-        "Ctrl+Alt+P"
+        "Ctrl+Shift+Alt+P"
     }
 }
 
@@ -284,6 +294,7 @@ impl StatusDto {
             exclude_label: exclude_offer(s).map(exclude_label),
             ignore_apps: s.ignore_apps.clone(),
             pause_label: pause_label(s, Instant::now()),
+            pause_left: s.pause_ends.map(|_| pause_label(s, Instant::now())),
             shortcut_note,
             skipped_note: s.last_copy_ignored.then_some(SKIPPED_TEXT),
             seq: 0,
@@ -449,6 +460,46 @@ mod tests {
         assert_eq!(exclude_label("com.microsoft.VSCode"), "Exclude VSCode");
         assert_eq!(exclude_label("KeePassXC.EXE"), "Exclude KeePassXC");
         assert_eq!(exclude_label("code"), "Exclude code");
+    }
+
+    #[test]
+    fn shortcut_avoids_altgr_and_finder() {
+        // AltGr is Ctrl+Alt on German layouts; Cmd+Option+P is Finder's.
+        let name = shortcut_name();
+        assert!(name == "Ctrl+Shift+Alt+P" || name == "\u{2318}\u{21e7}\u{2325}P");
+    }
+
+    #[test]
+    fn suspect_notices_have_their_own_short_limit() {
+        let t0 = Instant::now();
+        let mut held_back = RateLimit::new(NOTICE_GAP);
+        let mut suspect = RateLimit::new(SUSPECT_NOTICE_GAP);
+        assert!(held_back.allow(t0));
+        // A "Password not sent" just now does not hide a held-back suspect.
+        assert!(suspect.allow(t0 + Duration::from_secs(1)));
+        // A second suspect a few seconds later is shown too.
+        assert!(suspect.allow(t0 + Duration::from_secs(1) + SUSPECT_NOTICE_GAP));
+        assert!(SUSPECT_NOTICE_GAP < NOTICE_GAP);
+    }
+
+    #[test]
+    fn window_gets_the_pause_countdown_only_for_a_timed_pause() {
+        let mut s = Status::default();
+        assert_eq!(StatusDto::new(&s, None, Vec::new(), None).pause_left, None);
+        s.paused = true;
+        assert_eq!(
+            StatusDto::new(&s, None, Vec::new(), None).pause_left,
+            None,
+            "a pause set by hand has no countdown"
+        );
+        s.pause_ends = Some(Instant::now() + Duration::from_secs(42));
+        let left = StatusDto::new(&s, None, Vec::new(), None)
+            .pause_left
+            .expect("countdown");
+        assert!(
+            left.starts_with("Paused - ") && left.ends_with(" s left"),
+            "{left}"
+        );
     }
 
     #[test]

@@ -31,11 +31,11 @@ run by n0, the iroh maintainers.
 copy counts as a password in these cases:
 - The clipboard is marked as one. Password managers mark their copies
   (`ExcludeClipboardContentFromMonitorProcessing` and related formats on Windows, the
-  nspasteboard.org types on macOS), and so do Chromium browsers and Firefox.
+  nspasteboard.org types on macOS), and so do Chromium browsers. Firefox is reported to mark copies from its password page; this is not yet confirmed.
 - It was copied in a known password app: KeePass, KeePassXC, Bitwarden, 1Password, Enpass,
   Proton Pass (Windows, macOS), Apple Passwords, Keychain Access, Strongbox (macOS). The list is
   built in. *Exclude* in the tray menu goes further for one app: nothing copied there is synced.
-- It was copied on Edge's settings pages, which include the password page (Edge sets no marker
+- It was copied on Edge's settings pages on Windows, which include the password page (Edge sets no marker
   there).
 - It contains a known secret key (GitHub, GitLab, OpenAI, AWS, Slack, JWT, private keys), in any
   app. Such a copy is handled as *suspect*, below.
@@ -45,7 +45,7 @@ copy counts as a password in these cases:
 
 A **suspect** copy (the last two cases) is held back, not thrown away. omnihand keeps only the
 latest one, in memory, for 2 minutes. It is never written to disk, logged, or shown in the tray, a
-notification or the window; only the app name and the time are reported. The notification says
+notification or the window; only the app name is reported. The notification says
 "Held back: looks like a password". **Send held copy as normal text** sends exactly that held
 text, as a normal copy, if it was a false alarm. With *Also sync passwords* on on both computers,
 a suspect copy is sent marked as a password, like any other. If omnihand cannot tell which app
@@ -53,7 +53,7 @@ copied on macOS, it treats the copy as a password. On Windows an unknown app is 
 password app, so that elevated programs and the lock screen do not hold back every copy; markers
 and known keys still apply.
 
-**Pause 60 s** (tray menu, Ctrl+Alt+P / ⌘⌥P) stops sending and receiving for exactly 60 seconds,
+**Pause 60 s** (tray menu, Ctrl+Shift+Alt+P / ⌘⇧⌥P) stops sending and receiving for exactly 60 seconds,
 then ends by itself. It never ends a Pause you set by hand.
 
 The receiving computer writes a received password with the same markers, so it stays out of

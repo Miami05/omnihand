@@ -69,6 +69,14 @@ function render(s) {
 
   // A copy that looks like a password is held back (the text is never here).
   $("held").hidden = !s.held_suspect;
+  // Nothing is sent while paused: the button waits for the pause to end.
+  $("send-held").disabled = !!s.paused;
+  $("held-paused").hidden = !s.paused;
+
+  // A timed "Pause 60 s" counts down here too.
+  const pauseLeft = $("pause-left");
+  pauseLeft.hidden = !s.pause_left;
+  pauseLeft.textContent = s.pause_left || "";
 
   // "Never sync copies from...": app ids, set with textContent.
   const ignored = $("ignored");
