@@ -252,8 +252,36 @@ fn is_email(s: &str) -> bool {
     s.split_once('@').is_some_and(|(local, domain)| {
         !local.is_empty()
             && all(local, |c| c.is_ascii_alphanumeric() || "._%+-".contains(c))
-            && is_host(domain)
+            && is_host(&domain.to_ascii_lowercase())
+            // Each label is written in one plain way: `example`, `Example`,
+            // `COM`; never mixed like `iR` or `POttB`.
+            && domain.split('.').all(|l| {
+                let rest = l.get(1..).unwrap_or("");
+                all(l, |c| !c.is_ascii_uppercase())
+                    || all(l, |c| !c.is_ascii_lowercase())
+                    || all(rest, |c| !c.is_ascii_uppercase())
+            })
     })
+}
+
+/// A generated passphrase: 3 or more words of 3-10 letters joined by one
+/// separator, with a capital and a number (`Cabin-Lemon-Tulip7`, Bitwarden
+/// and 1Password style). Checked before the word allow-list, which would
+/// otherwise take it for ordinary words.
+fn is_passphrase(t: &str) -> bool {
+    let Some(sep) = t.chars().find(|c| "-_.~,+".contains(*c)) else {
+        return false;
+    };
+    let words: Vec<&str> = t.split(sep).collect();
+    words.len() >= 3
+        && words.iter().all(|w| {
+            let letters = w.trim_matches(|c: char| c.is_ascii_digit());
+            (3..=10).contains(&letters.chars().count())
+                && all(letters, char::is_alphabetic)
+                && all(w, |c| c.is_alphanumeric())
+        })
+        && t.chars().any(char::is_uppercase)
+        && t.chars().any(|c| c.is_ascii_digit())
 }
 
 /// A path that starts with a home or environment variable: `~/x`, `$HOME/.config`,
@@ -306,6 +334,18 @@ fn is_word_part(part: &str) -> bool {
         if !c[i].is_alphabetic() {
             return false;
         }
+        // Letters without case (Japanese, Chinese, Arabic ...): a word as is.
+        // Always moves on, so the loop cannot stall.
+        if !c[i].is_uppercase() && !c[i].is_lowercase() {
+            while i < c.len()
+                && c[i].is_alphabetic()
+                && !c[i].is_uppercase()
+                && !c[i].is_lowercase()
+            {
+                i += 1;
+            }
+            continue;
+        }
         let mut uppers = 0;
         while i < c.len() && c[i].is_uppercase() {
             i += 1;
@@ -319,18 +359,32 @@ fn is_word_part(part: &str) -> bool {
         if lowers == 0 {
             continue; // capitals only: an acronym or code letters
         }
-        if uppers > 1 || (lowers == 1 && start != 0) {
+        // An acronym before a word: `HTTPResponse` is HTTP + Response, so the
+        // word starts at the last capital (`QZXrtu` is QZ + Xrtu).
+        let word_start = if uppers > 1 { lower - 1 } else { start };
+        if (lowers == 1 && word_start != 0) || (uppers > 1 && lowers < 3) {
             return false;
         }
         if mixed {
-            let word: String = c[start..i].iter().collect::<String>().to_lowercase();
-            if !word.chars().any(|x| "aeiouyäöü".contains(x)) {
+            let word: String = c[word_start..i].iter().collect::<String>().to_lowercase();
+            let vowel = |x: char| "aeiouyäöü".contains(x);
+            if !word.chars().any(vowel) || longest_run(&word, |x| !vowel(x)) > 3 {
                 return false;
             }
             long_word |= word.chars().count() >= 3;
         }
     }
     !mixed || long_word
+}
+
+/// The longest run of characters that meet `f`.
+fn longest_run(s: &str, f: impl Fn(char) -> bool) -> usize {
+    let (mut best, mut run) = (0, 0);
+    for c in s.chars() {
+        run = if f(c) { run + 1 } else { 0 };
+        best = best.max(run);
+    }
+    best
 }
 
 /// Ordinary words, numbers and codes joined by separators: `Ryzen7-5800X3D`,
@@ -420,7 +474,7 @@ pub fn looks_like_password(t: &str) -> bool {
     if t.chars().any(char::is_whitespace) {
         return false;
     }
-    if is_apple_generated(t) {
+    if is_apple_generated(t) || is_passphrase(t) {
         return true;
     }
     if t.is_empty() || on_allow_list(t) {
@@ -664,6 +718,13 @@ mod tests {
             "SKU-4711-XL",
             "/tmp/Photo1Edit2Final3.jpg",
             "IMG_20261209_143012.jpg",
+            // Third review pass.
+            "Jane.Doe@Example.COM",
+            "getHTTPResponse2",
+            "parseXMLFile",
+            "日本語",
+            "東京タワー2026",
+            "Привет-Мир",
             "report(1).pdf",
             "example.com:8080",
             "~/projects/clipmesh",
@@ -698,6 +759,11 @@ mod tests {
             "$7QZX92RTU4VMN",
             "~/Qp2x/Lm9vR",
             "qz.vn/Qp2x/Lm9vR",
+            // Third review pass: generated passphrases (Bitwarden, 1Password).
+            "Cabin-Lemon-Tulip7",
+            "Cabin_Lemon_Tulip_Ocean4",
+            "cabin.Lemon.tulip9",
+            "2tOkB-xcMAq@iR.POttB",
         ] {
             assert!(is_suspect(p, true), "{p}");
         }
