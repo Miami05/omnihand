@@ -169,24 +169,52 @@ fn is_iban(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() >= 15
         && b.len() <= 34
-        && b[..2].iter().all(u8::is_ascii_alphabetic)
+        && b[..2].iter().all(u8::is_ascii_uppercase)
         && b[2..4].iter().all(u8::is_ascii_digit)
-        && b[4..].iter().all(u8::is_ascii_alphanumeric)
+        && b[4..]
+            .iter()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
 }
 
 fn is_ups_tracking(s: &str) -> bool {
     s.len() == 18 && s.starts_with("1Z") && s[2..].chars().all(|c| c.is_ascii_alphanumeric())
 }
 
-/// Every segment of a path is plain (letters, digits, `._-~+`) and none looks
-/// like a password on its own, so a prefix cannot excuse a random suffix
-/// (`~/k7#Qp!2xLm9vR`, `qz.vn/K7!xP2m`).
+/// Every segment of a path is plain (letters, digits, `._-~+`) and word-shaped,
+/// however short, so a prefix cannot excuse a random suffix (`~/k7#Qp!2xLm9vR`,
+/// `qz.vn/Qp2x/Lm9vR`).
 fn plain_segments(rest: &str) -> bool {
     rest.split(['/', '\\'])
         .filter(|seg| !seg.is_empty())
-        .all(|seg| {
-            all(seg, |c| c.is_alphanumeric() || "._-~+".contains(c)) && !looks_like_password(seg)
-        })
+        .all(|seg| all(seg, |c| c.is_alphanumeric() || "._-~+".contains(c)) && is_word_shaped(seg))
+}
+
+/// Environment variables a copied path really starts with.
+const ENV_NAMES: &[&str] = &[
+    "HOME",
+    "USER",
+    "PWD",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "USERPROFILE",
+    "TEMP",
+    "TMP",
+    "PROGRAMFILES",
+    "PROGRAMDATA",
+    "SYSTEMROOT",
+    "WINDIR",
+    "HOMEPATH",
+    "HOMEDRIVE",
+    "ONEDRIVE",
+    "PUBLIC",
+];
+
+fn is_env_name(name: &str) -> bool {
+    ENV_NAMES.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
 fn is_path(s: &str) -> bool {
@@ -224,7 +252,7 @@ fn is_email(s: &str) -> bool {
     s.split_once('@').is_some_and(|(local, domain)| {
         !local.is_empty()
             && all(local, |c| c.is_ascii_alphanumeric() || "._%+-".contains(c))
-            && is_host(&domain.to_ascii_lowercase())
+            && is_host(domain)
     })
 }
 
@@ -239,28 +267,33 @@ fn is_env_path(s: &str) -> bool {
     if let Some(rest) = s.strip_prefix('$') {
         let n = rest
             .chars()
-            .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
             .count();
-        return n > 0 && path_rest(&rest[n..]);
+        return is_env_name(&rest[..n]) && path_rest(&rest[n..]);
     }
     if let Some(rest) = s.strip_prefix('%') {
-        return rest.split_once('%').is_some_and(|(name, after)| {
-            !name.is_empty()
-                && all(name, |c| c.is_ascii_alphanumeric() || c == '_')
-                && path_rest(after)
-        });
+        return rest
+            .split_once('%')
+            .is_some_and(|(name, after)| is_env_name(name) && path_rest(after));
     }
     false
 }
 
-/// Characters that split ordinary words, numbers and codes.
-const WORD_SEPARATORS: &str = "-_.,:#/\\<>()[]{}+";
+/// Characters that split ordinary words, numbers and codes. `#` only counts as
+/// a leading tag (`#Rust2024Edition`), never between parts.
+const WORD_SEPARATORS: &str = "-_.,:/\\<>()[]{}+";
 
-/// One part made of words, capitals and numbers: `iPhone16Pro`, `5800X3D`, `xL`.
-/// A single lower-case letter is only allowed at the start, and never right
-/// after capitals (`Lm`), which is what random strings are full of.
+/// One part made of words, capitals and numbers: `iPhone16Pro`, `5800X3D`,
+/// `MyDocument`, `x86`. Rules that random strings rarely meet:
+/// - a run of capitals is an acronym (`PDF`, `X`) unless one capital starts a word;
+///   capitals straight into lower case (`QZXrtu`) are not a word;
+/// - a single lower-case letter only starts the part (`iPhone`, `x86`, `My`);
+/// - when the part mixes cases, every word has a vowel and one word has at
+///   least 3 letters (`Qzx`, `Vmn`, `aB`, `Gh` are not words).
 fn is_word_part(part: &str) -> bool {
     let c: Vec<char> = part.chars().collect();
+    let mixed = c.iter().any(|x| x.is_uppercase()) && c.iter().any(|x| x.is_lowercase());
+    let mut long_word = false;
     let mut i = 0;
     while i < c.len() {
         let start = i;
@@ -268,30 +301,36 @@ fn is_word_part(part: &str) -> bool {
             while i < c.len() && c[i].is_ascii_digit() {
                 i += 1;
             }
-        } else if c[i].is_uppercase() {
-            while i < c.len() && c[i].is_uppercase() {
-                i += 1;
-            }
-            let lower = i;
-            while i < c.len() && c[i].is_lowercase() {
-                i += 1;
-            }
-            // "My" in `MyDocument` starts the part; inside it, `Lm` is noise.
-            if i - lower == 1 && start != 0 {
-                return false;
-            }
-        } else if c[i].is_lowercase() {
-            while i < c.len() && c[i].is_lowercase() {
-                i += 1;
-            }
-            if i - start == 1 && start != 0 {
-                return false;
-            }
-        } else {
+            continue;
+        }
+        if !c[i].is_alphabetic() {
             return false;
         }
+        let mut uppers = 0;
+        while i < c.len() && c[i].is_uppercase() {
+            i += 1;
+            uppers += 1;
+        }
+        let lower = i;
+        while i < c.len() && c[i].is_lowercase() {
+            i += 1;
+        }
+        let lowers = i - lower;
+        if lowers == 0 {
+            continue; // capitals only: an acronym or code letters
+        }
+        if uppers > 1 || (lowers == 1 && start != 0) {
+            return false;
+        }
+        if mixed {
+            let word: String = c[start..i].iter().collect::<String>().to_lowercase();
+            if !word.chars().any(|x| "aeiouyäöü".contains(x)) {
+                return false;
+            }
+            long_word |= word.chars().count() >= 3;
+        }
     }
-    true
+    !mixed || long_word
 }
 
 /// Ordinary words, numbers and codes joined by separators: `Ryzen7-5800X3D`,
@@ -303,17 +342,18 @@ fn is_word_shaped(s: &str) -> bool {
         Some(rest) if !rest.chars().any(|c| c.is_ascii_digit()) => rest,
         _ => s,
     };
+    let s = s.strip_prefix('#').unwrap_or(s);
     let parts: Vec<&str> = s
         .split(|c: char| WORD_SEPARATORS.contains(c))
         .filter(|p| !p.is_empty())
         .collect();
-    // Real codes switch between letters and digits a few times (`5800X3D`: 3);
-    // random strings keep switching (`Qzx7Rtu2Vmn9KLP4`: 7).
+    // Real codes switch between letters and digits a few times
+    // (`Photo1Edit2Final3`: 5); random strings keep switching.
     let switches: Vec<usize> = parts.iter().map(|p| letter_digit_switches(p)).collect();
     !parts.is_empty()
         && parts.iter().all(|p| is_word_part(p))
-        && switches.iter().all(|&n| n <= 3)
-        && switches.iter().sum::<usize>() <= 4
+        && switches.iter().all(|&n| n <= 5)
+        && switches.iter().sum::<usize>() <= 6
 }
 
 /// How often the text switches between a letter and a digit.
@@ -409,26 +449,9 @@ pub fn looks_like_password(t: &str) -> bool {
     if !lower && only_dash_symbols {
         return false;
     }
-    if !symbol && has_lower_run(t, 5) {
-        return false;
-    }
+    // camelCase identifiers (`getForegroundWindow2`) are word-shaped (allow list);
+    // a bare run of lower-case letters is no proof: random strings have them too.
     true
-}
-
-/// True if the text has `n` lower-case letters in a row.
-fn has_lower_run(t: &str, n: usize) -> bool {
-    let mut run = 0;
-    for c in t.chars() {
-        if c.is_lowercase() {
-            run += 1;
-            if run >= n {
-                return true;
-            }
-        } else {
-            run = 0;
-        }
-    }
-    false
 }
 
 /// A copy to hold back for a second look: a known key anywhere, or a
@@ -638,7 +661,10 @@ mod tests {
             "%APPDATA%/omnihand",
             "Kundennr.4711-A",
             "Zoom-ID:8745",
-            "SKU-4711-xL",
+            "SKU-4711-XL",
+            "/tmp/Photo1Edit2Final3.jpg",
+            "IMG_20261209_143012.jpg",
+            "report(1).pdf",
             "example.com:8080",
             "~/projects/clipmesh",
         ] {
@@ -664,9 +690,69 @@ mod tests {
             "qz.vn/K7!xP2m",
             "github.com/xK9#pQ2!mL",
             "%APPDATA%/k7#Qp!2xLm9vR",
+            // Second review pass.
+            "QZXrtu7VMNklp42",
+            "aB7#cD2#eF9#Gh",
+            "aB7-cD2-eF9-Gh",
+            "%Qp2xLm9vR7%",
+            "$7QZX92RTU4VMN",
+            "~/Qp2x/Lm9vR",
+            "qz.vn/Qp2x/Lm9vR",
         ] {
             assert!(is_suspect(p, true), "{p}");
         }
+    }
+
+    /// Random passwords as managers generate them (12-20 chars; letters and
+    /// digits, with and without symbols): almost none may pass as normal text.
+    #[test]
+    fn random_generated_passwords_are_almost_always_suspect() {
+        const ALNUM: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        const SYMBOLS: &[u8] = b"!#$%&*-_.@?";
+        let mut seed: u64 = 0x5eed_2f16;
+        let mut next = move |n: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) as usize) % n
+        };
+        let (mut total, mut missed) = (0, 0);
+        let mut examples: Vec<String> = Vec::new();
+        for round in 0..5000 {
+            let len = 12 + next(9);
+            let with_symbols = round % 2 == 0;
+            let pw: String = (0..len)
+                .map(|_| {
+                    if with_symbols && next(5) == 0 {
+                        SYMBOLS[next(SYMBOLS.len())] as char
+                    } else {
+                        ALNUM[next(ALNUM.len())] as char
+                    }
+                })
+                .collect();
+            // A string with only 1-2 kinds of characters is not what managers
+            // generate (they mix all kinds); skip those.
+            let kinds = [
+                pw.chars().any(|c| c.is_ascii_lowercase()),
+                pw.chars().any(|c| c.is_ascii_uppercase()),
+                pw.chars().any(|c| c.is_ascii_digit()),
+            ];
+            if kinds.iter().filter(|&&k| k).count() < 3 {
+                continue;
+            }
+            total += 1;
+            if !is_suspect(&pw, true) {
+                missed += 1;
+                if examples.len() < 40 {
+                    examples.push(pw);
+                }
+            }
+        }
+        // At most 0.5 % slip through.
+        assert!(
+            missed * 200 <= total,
+            "{missed} of {total} random passwords passed as normal: {examples:?}"
+        );
     }
 
     /// Accepted false alarm (spec section 5.5): indistinguishable from a password
@@ -674,5 +760,7 @@ mod tests {
     #[test]
     fn mixed_order_ids_are_an_accepted_false_alarm() {
         assert!(is_suspect("Order#AB-9921c", true));
+        // A lone lower-case letter next to a capital reads as noise.
+        assert!(is_suspect("SKU-4711-xL", true));
     }
 }
