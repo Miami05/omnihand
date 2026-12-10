@@ -178,9 +178,20 @@ fn is_ups_tracking(s: &str) -> bool {
     s.len() == 18 && s.starts_with("1Z") && s[2..].chars().all(|c| c.is_ascii_alphanumeric())
 }
 
+/// Every segment of a path is plain (letters, digits, `._-~+`) and none looks
+/// like a password on its own, so a prefix cannot excuse a random suffix
+/// (`~/k7#Qp!2xLm9vR`, `qz.vn/K7!xP2m`).
+fn plain_segments(rest: &str) -> bool {
+    rest.split(['/', '\\'])
+        .filter(|seg| !seg.is_empty())
+        .all(|seg| {
+            all(seg, |c| c.is_alphanumeric() || "._-~+".contains(c)) && !looks_like_password(seg)
+        })
+}
+
 fn is_path(s: &str) -> bool {
     let b = s.as_bytes();
-    (s.starts_with('/') && all(s, |c| c.is_alphanumeric() || "/._-~+".contains(c)))
+    (s.starts_with('/') && plain_segments(s))
         || (b.len() >= 3
             && b[0].is_ascii_alphabetic()
             && b[1] == b':'
@@ -204,7 +215,9 @@ fn is_host(host: &str) -> bool {
 
 /// A host with an optional port or path, no scheme: `github.com/Miami05/omnihand`.
 fn is_host_path(s: &str) -> bool {
-    is_host(s.split(['/', ':']).next().unwrap_or(""))
+    let (host_port, rest) = s.split_once('/').unwrap_or((s, ""));
+    let (host, port) = host_port.split_once(':').unwrap_or((host_port, ""));
+    is_host(host) && all(port, |c| c.is_ascii_digit()) && plain_segments(rest)
 }
 
 fn is_email(s: &str) -> bool {
@@ -215,27 +228,13 @@ fn is_email(s: &str) -> bool {
     })
 }
 
-const FILE_EXTENSIONS: &[&str] = &[
-    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "txt", "md", "csv", "rtf",
-    "png", "jpg", "jpeg", "gif", "svg", "webp", "heic", "bmp", "mp3", "mp4", "mov", "wav", "zip",
-    "7z", "rar", "tar", "gz", "iso", "exe", "msi", "dmg", "pkg", "apk", "rs", "js", "ts", "py",
-    "json", "toml", "yaml", "yml", "xml", "html", "css", "sql", "sh", "ps1", "bat", "log", "ini",
-    "cfg", "conf", "eml", "msg", "ics", "vcf",
-];
-
-/// A file name with a known extension: `Rechnung_2026-12.pdf`.
-fn is_file_name(s: &str) -> bool {
-    s.rsplit_once('.').is_some_and(|(stem, ext)| {
-        !stem.is_empty() && FILE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
-    })
-}
-
 /// A path that starts with a home or environment variable: `~/x`, `$HOME/.config`,
-/// `%APPDATA%/omnihand`.
+/// `%APPDATA%/omnihand`. File names (`Rechnung_2026-12.pdf`) are word-shaped,
+/// so they need no rule of their own: an extension never excuses a random name.
 fn is_env_path(s: &str) -> bool {
-    let path_rest = |r: &str| r.is_empty() || r.starts_with(['/', '\\']);
+    let path_rest = |r: &str| (r.is_empty() || r.starts_with(['/', '\\'])) && plain_segments(r);
     if s.starts_with("~/") || s.starts_with("~\\") {
-        return true;
+        return plain_segments(&s[2..]);
     }
     if let Some(rest) = s.strip_prefix('$') {
         let n = rest
@@ -277,7 +276,8 @@ fn is_word_part(part: &str) -> bool {
             while i < c.len() && c[i].is_lowercase() {
                 i += 1;
             }
-            if i - lower == 1 {
+            // "My" in `MyDocument` starts the part; inside it, `Lm` is noise.
+            if i - lower == 1 && start != 0 {
                 return false;
             }
         } else if c[i].is_lowercase() {
@@ -303,11 +303,25 @@ fn is_word_shaped(s: &str) -> bool {
         Some(rest) if !rest.chars().any(|c| c.is_ascii_digit()) => rest,
         _ => s,
     };
-    let mut parts = s
+    let parts: Vec<&str> = s
         .split(|c: char| WORD_SEPARATORS.contains(c))
         .filter(|p| !p.is_empty())
-        .peekable();
-    parts.peek().is_some() && parts.all(is_word_part)
+        .collect();
+    // Real codes switch between letters and digits a few times (`5800X3D`: 3);
+    // random strings keep switching (`Qzx7Rtu2Vmn9KLP4`: 7).
+    let switches: Vec<usize> = parts.iter().map(|p| letter_digit_switches(p)).collect();
+    !parts.is_empty()
+        && parts.iter().all(|p| is_word_part(p))
+        && switches.iter().all(|&n| n <= 3)
+        && switches.iter().sum::<usize>() <= 4
+}
+
+/// How often the text switches between a letter and a digit.
+fn letter_digit_switches(s: &str) -> usize {
+    let c: Vec<char> = s.chars().collect();
+    c.windows(2)
+        .filter(|w| w[0].is_ascii_digit() != w[1].is_ascii_digit())
+        .count()
 }
 
 /// Apple's strong password shape: three groups of six letters and digits
@@ -329,7 +343,6 @@ fn on_allow_list(t: &str) -> bool {
         || t.contains("://")
         || is_email(t)
         || is_host_path(t)
-        || is_file_name(t)
         || is_env_path(t)
         || is_word_shaped(t)
         || all(t, |c| c.is_ascii_digit() || "-./: ".contains(c))
@@ -644,6 +657,13 @@ mod tests {
             "/Kx9#pQ2mLr7",         // not a path
             "Qp2xLm9vR.pdfx",       // not a known extension
             "$wq2Lz9xR!",           // not an env path
+            // Found by the PR #16 review: a prefix or suffix must not excuse them.
+            "Qzx7Rtu2Vmn9KLP4",
+            "Qp2xLm9vR.pdf",
+            "~/k7#Qp!2xLm9vR",
+            "qz.vn/K7!xP2m",
+            "github.com/xK9#pQ2!mL",
+            "%APPDATA%/k7#Qp!2xLm9vR",
         ] {
             assert!(is_suspect(p, true), "{p}");
         }
