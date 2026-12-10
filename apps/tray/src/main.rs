@@ -13,7 +13,7 @@
 //!
 //! A copy that looks like a password is held back; the menu and the window
 //! offer to send it as normal text. The menu also has "Pause 60 s" (and the
-//! shortcut Ctrl+Alt+P / Cmd+Option+P) and "Exclude <app>", and the window
+//! shortcut Ctrl+Shift+Alt+P / Cmd+Shift+Option+P) and "Exclude <app>", and the window
 //! lists the excluded apps. None of this ever shows the copied text.
 //!
 //! "Also sync passwords" asks for one confirmation before it turns on, shows
@@ -38,9 +38,10 @@ use core_app::pair::JoinTarget;
 use lifecycle::{Lifecycle, Started};
 use serde::Serialize;
 use status::{
-    CONFIRM_TEXT, CONFIRM_TITLE, NOTICE_GAP, RateLimit, SEND_HELD_LABEL, SKIPPED_TEXT, StatusDto,
-    exclude_label, exclude_offer, held_back_holds, held_back_text, held_text, menu_text, notices,
-    passwords_line, pause_label, shortcut_taken_text, state_label,
+    CONFIRM_TEXT, CONFIRM_TITLE, HELD_PAUSED_TEXT, NOTICE_GAP, RateLimit, SEND_HELD_LABEL,
+    SKIPPED_TEXT, SUSPECT_NOTICE_GAP, StatusDto, exclude_label, exclude_offer, held_back_holds,
+    held_back_text, held_text, menu_text, notices, passwords_line, pause_label,
+    shortcut_taken_text, state_label,
 };
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -89,6 +90,12 @@ struct AppState {
     /// "Password not sent" notifications, at most one per [`NOTICE_GAP`]
     /// (kept across engine restarts).
     notices: Mutex<RateLimit>,
+    /// "Held back: looks like a password" notifications, their own limit
+    /// ([`SUSPECT_NOTICE_GAP`]), so a "Password not sent" does not hide one.
+    suspect_notices: Mutex<RateLimit>,
+    /// The "Pause 60 s" menu item, so its countdown can be redrawn each
+    /// second without rebuilding the open menu.
+    pause_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     /// The "turn passwords on?" question is on screen (never two at once).
     asking: Mutex<bool>,
     /// Why the shortcut for "Pause 60 s" is not working (shown in the window).
@@ -112,6 +119,8 @@ impl AppState {
             passwords: Mutex::new(None),
             seq: AtomicU64::new(0),
             notices: Mutex::new(RateLimit::new(NOTICE_GAP)),
+            suspect_notices: Mutex::new(RateLimit::new(SUSPECT_NOTICE_GAP)),
+            pause_item: Mutex::new(None),
             asking: Mutex::new(false),
             shortcut_note: Mutex::new(None),
         }
@@ -307,23 +316,52 @@ async fn forward_status(app: AppHandle, mut rx: tokio::sync::watch::Receiver<Sta
         // Only when a copy is held now: a count that moved down (a restarted
         // engine) or a copy already sent is no news.
         if new_suspect && s.held_suspect.is_some() {
-            notify(&app, held_text());
+            notify(&app, |st| &st.suspect_notices, held_text());
         }
-        if rx.changed().await.is_err() {
-            break;
+        // While a timed pause runs, its countdown is redrawn every second.
+        let mut ticking = s.pause_ends.is_some();
+        loop {
+            tokio::select! {
+                r = rx.changed() => {
+                    if r.is_err() {
+                        return;
+                    }
+                    break;
+                }
+                _ = tokio::time::sleep(Duration::from_secs(1)), if ticking => {
+                    ticking = rx.borrow().pause_ends.is_some();
+                    tick_pause(&app);
+                }
+            }
         }
+    }
+}
+
+/// Redraws only the pause countdown: the menu item's text and the window.
+fn tick_pause(app: &AppHandle) {
+    let a = app.clone();
+    let r = app.run_on_main_thread(move || {
+        let state = a.state::<AppState>();
+        let (s, dto) = state.view();
+        if let Some(item) = lock(&state.pause_item).as_ref() {
+            let _ = item.set_text(pause_label(&s, Instant::now()));
+        }
+        let _ = a.emit("status", dto);
+    });
+    if let Err(e) = r {
+        eprintln!("cannot redraw: {e}");
     }
 }
 
 /// "Password not sent: <device> does not accept passwords", rate-limited.
 fn notify_held_back(app: &AppHandle, device: Option<&str>) {
-    notify(app, held_back_text(device));
+    notify(app, |st| &st.notices, held_back_text(device));
 }
 
-/// A notification, at most one per [`NOTICE_GAP`] (shared by all kinds: the
-/// tray menu and the window keep the news for a notice that was held back).
-fn notify(app: &AppHandle, body: impl Into<String>) {
-    let allowed = lock(&app.state::<AppState>().notices).allow(Instant::now());
+/// A notification, rate-limited per kind (`limit` picks the kind's limit):
+/// the tray menu and the window keep the news for a notice that was held back.
+fn notify(app: &AppHandle, limit: fn(&AppState) -> &Mutex<RateLimit>, body: impl Into<String>) {
+    let allowed = lock(limit(&app.state::<AppState>())).allow(Instant::now());
     if !allowed {
         return;
     }
@@ -484,21 +522,33 @@ fn build_menu(
         None::<&str>,
     )?)?;
     // "Pause 60 s" does nothing while a pause set by hand is on.
-    menu.append(&MenuItem::with_id(
+    let pause_item = MenuItem::with_id(
         app,
         "pause60",
         pause_label(s, Instant::now()),
         running && (!s.paused || s.pause_ends.is_some()),
         None::<&str>,
-    )?)?;
+    )?;
+    menu.append(&pause_item)?;
+    *lock(&app.state::<AppState>().pause_item) = Some(pause_item);
     if s.held_suspect.is_some() {
+        // Nothing is sent while paused: the item waits for the pause to end.
         menu.append(&MenuItem::with_id(
             app,
             "send-held",
             SEND_HELD_LABEL,
-            running,
+            running && !s.paused,
             None::<&str>,
         )?)?;
+        if s.paused {
+            menu.append(&MenuItem::with_id(
+                app,
+                "send-held-paused",
+                HELD_PAUSED_TEXT,
+                false,
+                None::<&str>,
+            )?)?;
+        }
     }
     // The id carries the app, so a click excludes the app the label names even
     // if a newer copy arrived while the menu was open.
@@ -608,12 +658,14 @@ fn pause_60(app: &AppHandle) {
     refresh(app);
 }
 
-/// The shortcut for [`pause_60`]: Ctrl+Alt+P, Cmd+Option+P on macOS.
+/// The shortcut for [`pause_60`]: Ctrl+Shift+Alt+P, Cmd+Shift+Option+P on
+/// macOS. Not Ctrl+Alt+P: on German and other layouts AltGr is Ctrl+Alt, so
+/// AltGr+P would pause; and Cmd+Option+P is Finder's "Show Path Bar".
 fn pause_shortcut() -> Shortcut {
     let keys = if cfg!(target_os = "macos") {
-        Modifiers::SUPER | Modifiers::ALT
+        Modifiers::SUPER | Modifiers::SHIFT | Modifiers::ALT
     } else {
-        Modifiers::CONTROL | Modifiers::ALT
+        Modifiers::CONTROL | Modifiers::SHIFT | Modifiers::ALT
     };
     Shortcut::new(Some(keys), Code::KeyP)
 }

@@ -57,10 +57,10 @@ made it.
 
 **Caught**
 - Copies that carry a password marker: desktop password managers, and the browsers that set one
-  (Chrome, Brave, Opera and other Chromium browsers, Firefox).
+  (Chrome and other Chromium browsers such as Brave and Opera). Firefox is reported to mark the copies from its password page; this is still being checked.
 - Copies made in a password app: KeePass, KeePassXC, Bitwarden, 1Password, Enpass and Proton Pass
   on Windows; on macOS also Apple Passwords, Keychain Access and Strongbox.
-- The password page of Edge (every Edge settings page counts).
+- The password page of Edge on Windows (every Edge settings page counts).
 - A random-looking copy from a browser: one word of 8 to 64 characters that mixes letters,
   digits and symbols, like a generated password.
 - Known keys, from any app: GitHub, GitLab, OpenAI, AWS and Slack keys, JWT tokens and private
@@ -81,12 +81,12 @@ held copy lives in memory only, for 2 minutes, and omnihand never shows it.
 **What to do**
 - Use autofill instead of copying.
 - Copy from the desktop app of your password manager, not from its browser extension.
-- Press **Pause 60 s** (tray menu, or **Ctrl+Alt+P** on Windows, **⌘⌥P** on macOS) before you
+- Press **Pause 60 s** (tray menu, or **Ctrl+Shift+Alt+P** on Windows, **⌘⇧⌥P** on macOS) before you
   copy a password. Sync resumes by itself after 60 seconds.
 - Choose **Exclude** + the app name (for the app of your last copy) in the tray menu to never sync
   copies from that app. The window lists these under *Never sync copies from...* and lets you remove them again.
 
-## Limits of v0.1
+## Limits
 
 - Passwords you chose yourself and copy from a browser extension are **not** recognised as
   passwords (see [above](#what-omnihand-treats-as-a-password)): use Pause 60 s first.
