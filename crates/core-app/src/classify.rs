@@ -254,18 +254,20 @@ fn is_email(s: &str) -> bool {
             && all(local, |c| c.is_ascii_alphanumeric() || "._%+-".contains(c))
             && is_host(&domain.to_ascii_lowercase())
             // Each label is written in one plain way: `example`, `Example`,
-            // `COM`; never mixed like `iR` or `POttB`.
+            // `COM`, or as words (`GitHub`, `MyCompany`); never mixed like
+            // `iR` or `POttB`.
             && domain.split('.').all(|l| {
                 let rest = l.get(1..).unwrap_or("");
                 all(l, |c| !c.is_ascii_uppercase())
                     || all(l, |c| !c.is_ascii_lowercase())
                     || all(rest, |c| !c.is_ascii_uppercase())
+                    || is_word_part(l)
             })
     })
 }
 
 /// A generated passphrase: 3 or more words of 3-10 letters joined by one
-/// separator, with capital and small letters and a number (`Cabin-Lemon-Tulip7`, Bitwarden
+/// separator, with small letters and a capital or a number (`Cabin-Lemon-Tulip7`, Bitwarden
 /// and 1Password style). Checked before the word allow-list, which would
 /// otherwise take it for ordinary words.
 fn is_passphrase(t: &str) -> bool {
@@ -273,6 +275,8 @@ fn is_passphrase(t: &str) -> bool {
         return false;
     };
     let words: Vec<&str> = t.split(sep).collect();
+    let has_upper = t.chars().any(char::is_uppercase);
+    let digits = t.chars().filter(|c| c.is_ascii_digit()).count();
     words.len() >= 3
         && words.iter().all(|w| {
             let letters = w.trim_matches(|c: char| c.is_ascii_digit());
@@ -280,9 +284,14 @@ fn is_passphrase(t: &str) -> bool {
                 && all(letters, char::is_alphabetic)
                 && all(w, |c| c.is_alphanumeric())
         })
-        && t.chars().any(char::is_uppercase)
+        // Small letters, plus a capital or a number: `plethora-knapsack-endnote4`
+        // and `Plethora-Knapsack-Endnote` are generated too. Upper-case codes
+        // (`SKU-RED-XLARGE123`) have no small letters. A `.` phrase needs a
+        // capital, so host names (`docs2.example.com`) stay normal.
         && t.chars().any(char::is_lowercase)
-        && t.chars().any(|c| c.is_ascii_digit())
+        && (has_upper || (sep != '.' && digits > 0))
+        // Generators add one number; order and invoice numbers have more.
+        && digits <= 2
 }
 
 /// A path that starts with a home or environment variable: `~/x`, `$HOME/.config`,
@@ -369,7 +378,13 @@ fn is_word_part(part: &str) -> bool {
         if mixed {
             let word: String = c[word_start..i].iter().collect::<String>().to_lowercase();
             let vowel = |x: char| "aeiouyäöü".contains(x);
-            if !word.chars().any(vowel) || longest_run(&word, |x| !vowel(x)) > 3 {
+            // Long German compounds have 4 consonants in a row
+            // (`Rechnungsnummer`); short random words do not get that much room.
+            let max_run = if word.chars().count() >= 10 { 4 } else { 3 };
+            // The vowel test knows only Latin letters; generators use only
+            // ASCII, so words without any (`Привет`) are taken as they are.
+            let latin = word.chars().any(|x| x.is_ascii_alphabetic());
+            if latin && (!word.chars().any(vowel) || longest_run(&word, |x| !vowel(x)) > max_run) {
                 return false;
             }
             long_word |= word.chars().count() >= 3;
@@ -734,6 +749,15 @@ mod tests {
             "SKU-RED-XLARGE123",
             "ART-BLUE-MEDIUM42",
             "ABC123-DEF456-GHI789",
+            // Fourth review pass.
+            "Jane.Doe@GitHub.com",
+            "invoice@MyCompany.de",
+            "Rechnungsnummer2026",
+            "Geschäftsführung2026",
+            "ПриветМир2026",
+            "Annual.Report2026.pdf",
+            "Order-ACME-INV12345",
+            "docs2.example.com",
         ] {
             assert!(!is_suspect(t, true), "{t}");
         }
@@ -770,6 +794,13 @@ mod tests {
             "Cabin_Lemon_Tulip_Ocean4",
             "cabin.Lemon.tulip9",
             "2tOkB-xcMAq@iR.POttB",
+            // Fourth review pass: phrases with only a number or only capitals.
+            "plethora-knapsack-endnote4",
+            "glimpse0-spry-schnapps",
+            "Plethora-Knapsack-Endnote",
+            "Gizmo_Crisp_Spry",
+            "plethora-knapsack-ENDNOTE",
+            "plethora,knapsack,endnote7",
         ] {
             assert!(is_suspect(p, true), "{p}");
         }
@@ -834,5 +865,11 @@ mod tests {
         assert!(is_suspect("Order#AB-9921c", true));
         // A lone lower-case letter next to a capital reads as noise.
         assert!(is_suspect("SKU-4711-xL", true));
+        // Word codes with a number look exactly like a generated passphrase.
+        assert!(is_suspect("SKU-Blue-Large42", true));
+        // Two-letter words (`By`, `Id`) are too short to tell from noise.
+        assert!(is_suspect("getElementById2", true));
+        // A capitalised host name has the shape of a `.` passphrase.
+        assert!(is_suspect("Docs2.Example.com", true));
     }
 }

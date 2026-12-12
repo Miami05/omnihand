@@ -20,7 +20,7 @@ pub const NOTICE_GAP: Duration = Duration::from_secs(60);
 pub const SUSPECT_NOTICE_GAP: Duration = Duration::from_secs(5);
 
 /// Under "Send held copy as normal text" while paused: nothing is sent then.
-pub const HELD_PAUSED_TEXT: &str = "Paused - the held copy can be sent after the pause";
+pub const HELD_PAUSED_TEXT: &str = "Paused - resume to send the held copy before it expires";
 
 /// One device line for the window.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
