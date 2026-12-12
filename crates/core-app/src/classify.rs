@@ -265,7 +265,7 @@ fn is_email(s: &str) -> bool {
 }
 
 /// A generated passphrase: 3 or more words of 3-10 letters joined by one
-/// separator, with a capital and a number (`Cabin-Lemon-Tulip7`, Bitwarden
+/// separator, with capital and small letters and a number (`Cabin-Lemon-Tulip7`, Bitwarden
 /// and 1Password style). Checked before the word allow-list, which would
 /// otherwise take it for ordinary words.
 fn is_passphrase(t: &str) -> bool {
@@ -281,6 +281,7 @@ fn is_passphrase(t: &str) -> bool {
                 && all(w, |c| c.is_alphanumeric())
         })
         && t.chars().any(char::is_uppercase)
+        && t.chars().any(char::is_lowercase)
         && t.chars().any(|c| c.is_ascii_digit())
 }
 
@@ -419,7 +420,7 @@ fn letter_digit_switches(s: &str) -> usize {
 }
 
 /// Apple's strong password shape: three groups of six letters and digits
-/// joined by `-`, with a capital and a digit (`xavgyz-7boqwe-Zymcuv`).
+/// joined by `-`, with capital and small letters and a digit (`xavgyz-7boqwe-Zymcuv`).
 fn is_apple_generated(t: &str) -> bool {
     let groups: Vec<&str> = t.split('-').collect();
     groups.len() == 3
@@ -427,6 +428,7 @@ fn is_apple_generated(t: &str) -> bool {
             .iter()
             .all(|g| g.len() == 6 && all(g, |c| c.is_ascii_alphanumeric()))
         && t.chars().any(|c| c.is_ascii_uppercase())
+        && t.chars().any(|c| c.is_ascii_lowercase())
         && t.chars().any(|c| c.is_ascii_digit())
 }
 
@@ -728,6 +730,10 @@ mod tests {
             "report(1).pdf",
             "example.com:8080",
             "~/projects/clipmesh",
+            // Upper-case product codes: no small letters, so never a passphrase.
+            "SKU-RED-XLARGE123",
+            "ART-BLUE-MEDIUM42",
+            "ABC123-DEF456-GHI789",
         ] {
             assert!(!is_suspect(t, true), "{t}");
         }

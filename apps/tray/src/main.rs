@@ -337,7 +337,9 @@ async fn forward_status(app: AppHandle, mut rx: tokio::sync::watch::Receiver<Sta
     }
 }
 
-/// Redraws only the pause countdown: the menu item's text and the window.
+/// Redraws only the pause countdown: the menu item's text and the window's
+/// countdown line. Its own event, so the window does not rebuild its lists
+/// (and lose keyboard focus on a button) every second.
 fn tick_pause(app: &AppHandle) {
     let a = app.clone();
     let r = app.run_on_main_thread(move || {
@@ -346,7 +348,7 @@ fn tick_pause(app: &AppHandle) {
         if let Some(item) = lock(&state.pause_item).as_ref() {
             let _ = item.set_text(pause_label(&s, Instant::now()));
         }
-        let _ = a.emit("status", dto);
+        let _ = a.emit("pause_left", dto.pause_left);
     });
     if let Err(e) = r {
         eprintln!("cannot redraw: {e}");
