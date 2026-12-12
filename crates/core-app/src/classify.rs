@@ -326,12 +326,20 @@ const WORD_SEPARATORS: &str = "-_.,:/\\<>()[]{}+";
 /// - a run of capitals is an acronym (`PDF`, `X`) unless one capital starts a word;
 ///   capitals straight into lower case (`QZXrtu`) are not a word;
 /// - a single lower-case letter only starts the part (`iPhone`, `x86`, `My`);
-/// - when the part mixes cases, every word has a vowel and one word has at
-///   least 3 letters (`Qzx`, `Vmn`, `aB`, `Gh` are not words).
+/// - when the part mixes cases:
+///   - every word has a vowel and one word has at least 3 letters (`Qzx`, `Vmn`,
+///     `aB`, `Gh` are not words);
+///   - a lower-case word after a number has 3 or more letters (`16Pro` is fine,
+///     `2xa` is not);
+///   - at most one acronym or lone capital (`getHTTPResponse2`, `X509Certificate`;
+///     not `2Wrux1N7CHUW`);
+///   - at most one of the rare letters `j`, `q`, `z` (`jodF0Lku`, `Tjqio` are noise).
 fn is_word_part(part: &str) -> bool {
     let c: Vec<char> = part.chars().collect();
     let mixed = c.iter().any(|x| x.is_uppercase()) && c.iter().any(|x| x.is_lowercase());
     let mut long_word = false;
+    let mut capital_groups = 0;
+    let mut rare = 0;
     let mut i = 0;
     while i < c.len() {
         let start = i;
@@ -366,8 +374,18 @@ fn is_word_part(part: &str) -> bool {
             i += 1;
         }
         let lowers = i - lower;
+        // An acronym (`HTTP` in `HTTPResponse`) or a lone capital (`X` in `X509`).
+        if mixed && (uppers >= 2 || (uppers == 1 && lowers == 0)) {
+            capital_groups += 1;
+            if capital_groups > 1 {
+                return false;
+            }
+        }
         if lowers == 0 {
             continue; // capitals only: an acronym or code letters
+        }
+        if mixed && uppers == 0 && start != 0 && lowers < 3 {
+            return false;
         }
         // An acronym before a word: `HTTPResponse` is HTTP + Response, so the
         // word starts at the last capital (`QZXrtu` is QZ + Xrtu).
@@ -377,6 +395,10 @@ fn is_word_part(part: &str) -> bool {
         }
         if mixed {
             let word: String = c[word_start..i].iter().collect::<String>().to_lowercase();
+            rare += word.chars().filter(|x| "jqz".contains(*x)).count();
+            if rare > 1 {
+                return false;
+            }
             let vowel = |x: char| "aeiouyäöü".contains(x);
             // Long German compounds have 4 consonants in a row
             // (`Rechnungsnummer`); short random words do not get that much room.
@@ -509,7 +531,9 @@ pub fn looks_like_password(t: &str) -> bool {
         return false;
     }
     let h = entropy_bits_per_char(t);
-    if h < 3.0 || h * (len as f64) < 32.0 {
+    // 2.7 bits: a random 12-char password with a few repeated characters
+    // (`KqKdsqT7pMds`) still counts; `aaaa1111BBBB` does not.
+    if h < 2.7 || h * (len as f64) < 32.0 {
         return false;
     }
     // Structured-ID guards: voucher / order codes and camelCase identifiers.
@@ -856,6 +880,68 @@ mod tests {
             missed * 200 <= total,
             "{missed} of {total} random passwords passed as normal: {examples:?}"
         );
+    }
+
+    /// Each length on its own, as the managers generate them (Chrome and Firefox
+    /// 15, Bitwarden 14, KeePassXC 16-20; letters and digits, some with
+    /// symbols). Averages hide the short ones, so every family has its own limit.
+    #[test]
+    fn each_password_length_is_almost_always_suspect() {
+        const ALNUM: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        // Chrome leaves out look-alikes (l, 1, I, O, 0).
+        const NO_LOOKALIKES: &str = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        let mut seed: u64 = 0xabcd_ef12;
+        let mut next = move |n: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) as usize) % n
+        };
+        // (length, letters, symbols, most misses per 1000)
+        let families: [(usize, &str, &str, usize); 7] = [
+            (12, ALNUM, "", 10),
+            (14, ALNUM, "", 5),
+            (15, NO_LOOKALIKES, "", 5),
+            (16, ALNUM, "", 5),
+            (20, ALNUM, "", 5),
+            (15, NO_LOOKALIKES, "-_.:!", 10),
+            (12, ALNUM, "!#$%&*-_.@?", 10),
+        ];
+        for (len, letters, symbols, limit) in families {
+            let letters: Vec<char> = letters.chars().collect();
+            let symbols: Vec<char> = symbols.chars().collect();
+            let (mut total, mut missed) = (0, 0);
+            let mut examples: Vec<String> = Vec::new();
+            while total < 4000 {
+                let pw: String = (0..len)
+                    .map(|_| {
+                        if !symbols.is_empty() && next(8) == 0 {
+                            symbols[next(symbols.len())]
+                        } else {
+                            letters[next(letters.len())]
+                        }
+                    })
+                    .collect();
+                // Managers mix all kinds; skip strings that happen to miss one.
+                if !(pw.chars().any(|c| c.is_ascii_lowercase())
+                    && pw.chars().any(|c| c.is_ascii_uppercase())
+                    && pw.chars().any(|c| c.is_ascii_digit()))
+                {
+                    continue;
+                }
+                total += 1;
+                if !is_suspect(&pw, true) {
+                    missed += 1;
+                    if examples.len() < 20 {
+                        examples.push(pw);
+                    }
+                }
+            }
+            assert!(
+                missed * 1000 <= limit * total,
+                "{len} chars, symbols {symbols:?}: {missed} of {total} passed as normal: {examples:?}"
+            );
+        }
     }
 
     /// Accepted false alarm (spec section 5.5): indistinguishable from a password

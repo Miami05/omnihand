@@ -124,7 +124,13 @@ Pure, platform-neutral function, unit-tested with a table of examples.
    `sk-` (OpenAI-style length), `AKIA` + 16, `xox[abprs]-`, JWT (`eyJ…` with two
    dots), `-----BEGIN … PRIVATE KEY-----`.
 3. **Browser copy → Suspect if:** one token, 8–64 chars, ≥ 3 character classes,
-   Shannon entropy ≥ 3.0 bits/char and ≥ 32 bits total.
+   Shannon entropy ≥ 2.7 bits/char (was 3.0; PR #16) and ≥ 32 bits total.
+   Generated passphrases and Apple's 6-6-6 shape are Suspect before the allow list.
+   Measured on 4,000 random passwords per length (PR #16): at most 1 % pass as
+   Normal at 12 chars or with symbols, at most 0.5 % at 14-20 chars
+   (`each_password_length_is_almost_always_suspect`). Known gaps: passwords under
+   about 11 chars, passwords with only two character kinds, and all-lower-case
+   word phrases without a number.
 Thresholds are starting values; the builder tunes them against the example table,
 which must include the false-alarm cases from the research (voucher codes, UUIDs,
 Git SHAs, tracking numbers, IBANs, camelCase identifiers, German nouns).
