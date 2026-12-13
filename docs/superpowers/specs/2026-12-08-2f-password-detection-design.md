@@ -217,3 +217,36 @@ module layout, config format details.
 Mac: Firefox and Safari fake-password copy (`example.com` / `test` /
 `Test-Pass-123!`) — does it reach the PC? Results go into this doc and decide
 whether Firefox/Safari need anything beyond the existing markers.
+
+### Results (13.12.2026, PR #16, merged as b6e8478)
+Mac (PR build 37ddc79), all 9 checks passed:
+- 1-2 Firefox `about:logins` and Safari/Passwords copy: not sent (marker or
+  password app). Run with fake texts, not a real saved login.
+- 3 Safari-suggested password (6-6-6): held back; "Send" sends it as normal text.
+- 4 Normal copies (link, sentence, `Rechnung_2026-12.pdf`, `iPhone16Pro`,
+  `Jane.Doe@GitHub.com`): synced.
+- 5 Cmd+Shift+Option+P: pauses 60 s with a countdown.
+- 6 Held copy while paused: Send disabled. Checked in the tray menu, not in the
+  window.
+- 7-8 ChatGPT Copy button (website in Chrome, and the ChatGPT app): arrives on
+  the PC. ChatGPT itself drops the line breaks in code blocks (CodeMirror),
+  before omnihand reads the clipboard. An earlier "did not work" was a click
+  that never changed the Mac clipboard.
+- 9 Copy button on a GitHub code block: arrives on the PC.
+Firefox and Safari need nothing beyond the existing markers and app list.
+
+Found during the test and fixed in PR #16: a restarted device was refused as
+"busy" for about 30 s (until QUIC's idle timeout). Now its new connection
+replaces the old session at once. Live recheck passed (PC on 37ddc79, Mac on
+main b6e8478): Mac app quit and restarted at 01:30:39 (twice) and 01:48:54,
+syncing again after 1-2 s with no "busy" refusals (before: about 30 s and
+27-28 refusals).
+
+PC (Windows, build 37ddc79), all passed:
+- AltGr+P (Ctrl+Alt+P) does not pause: the tray stays "Syncing with ...".
+- Ctrl+Shift+Alt+P pauses: tray "Paused", menu counts down live
+  ("49 s left", then "48 s left").
+- A random 19-char value copied in Edge's settings window
+  (`edge://settings/autofill/passwords`), with another window brought to the
+  front right after the copy: never reached the Mac (Mac clipboard counter
+  unchanged). Control: a normal PC copy right after did arrive.
