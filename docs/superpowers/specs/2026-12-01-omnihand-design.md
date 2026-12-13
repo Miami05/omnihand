@@ -102,6 +102,7 @@ Android `EXTRA_IS_SENSITIVE`, Linux `x-kde-passwordManagerHint`.
 | 3 | Linux: clipboard on X11 and Wayland (wl-clipboard-rs, GNOME extension where needed), password marker `x-kde-passwordManagerHint`, tray app (webkit2gtk), packages | Linux joins the mesh as the third desktop | 4–6 wk |
 | 4 | iPhone: Swift app over UniFFI, QR pairing, receive clips, keyboard ext. paste, send via App Intents (Action Button, Back Tap, Control Center, Lock Screen, Shortcuts, Siri phrases EN/DE; Siri never required), share sheet (§6.3) | Windows ↔ iPhone works both ways | 6–8 wk |
 | 5 | Android: Kotlin app over the same UniFFI bridge, QR pairing, Quick Settings tile, share target, home-screen shortcuts | Android joins the mesh | 4–6 wk |
+| 6a | AI bridge: AI assistants on paired devices exchange messages over omnihand's encrypted link, through a local MCP server (§6.5) | an assistant on the PC asks the one on the Mac to run a check and gets the answer back | 2–3 wk |
 | 6 | Bring your own AI: optional add-on, open model on the user's own devices, automatic model choice, "use my strongest device" (§6.4) | Action Button → own Mac answers → answer on the phone and the PC clipboard | 3–4 wk |
 | 7 | File drop: photos/files/folders between all devices | file sent Windows → iPhone → Mac | 3–4 wk |
 | 8 | v1.0: signed installers, docs, website, grant application | public v1.0 | 3–4 wk |
@@ -116,10 +117,11 @@ Android `EXTRA_IS_SENSITIVE`, Linux `x-kde-passwordManagerHint`.
 Estimates are rough, at ~10 h/week.
 
 **Agreed order (owner, 2026-12-08):** 2f → 2g → 2h → 3 Linux → 4 iPhone →
-5 Android → 6 own AI → 7 files → 8 v1.0 → 9 → 10 → 11 → 12 → 13 → 14 → 15.
+5 Android → 6a AI bridge → 6 own AI → 7 files → 8 v1.0 → 9 → 10 → 11 → 12 → 13 → 14 → 15.
 *Renumbered 2026-12-08: Linux moved up from 8 to 3, Android to right after the
 iPhone (same UniFFI bridge and QR pairing), the extras of §6.2 got their own
-numbers. Older plans and release notes use the old numbers.*
+numbers. Older plans and release notes use the old numbers. 6a (AI bridge)
+added 2026-12-13.*
 
 ### 6.1 v0.1.x follow-ups (owner, 2026-12-04)
 
@@ -250,6 +252,34 @@ know model sizes.
 - **Disk check first:** nothing is downloaded when there is not enough space;
   omnihand says how much is needed.
 - **User override:** a bigger or smaller model, or "always ask my <device>".
+
+### 6.5 AI bridge between devices — Phase 6a (owner, 2026-12-13)
+
+AI assistants on the user's paired devices talk to each other over omnihand,
+with no cloud service and no account. Idea from the 2f live test, where a
+Claude session on the PC and one on the Mac had to pass reports through the
+owner by copy and paste.
+
+- **How:** omnihand ships a small local **MCP server**, the standard way AI
+  tools get extra tools. Any assistant that supports MCP can use it (Claude
+  Code, Codex, ChatGPT desktop and others); no assistant is built in.
+- **Tools (first cut):** `list_devices`, `send_to_device(device, text)` and
+  `read_messages()`. Messages travel as a new message kind on the existing
+  end-to-end encrypted link, next to clipboard text.
+- **Example:** the assistant on the PC asks the one on the Mac "run test 3
+  and report"; the answer comes back the same way, whichever assistant each
+  side uses.
+- **Security (an assistant that takes requests from another device is close
+  to remote control of that computer):**
+  - paired devices only, and off by default: switched on per device;
+  - incoming messages are **information, never commands**: the receiving
+    assistant shows the user what was asked, and its own permission rules
+    still apply (so a manipulated web page on one device cannot steer the
+    assistant on another);
+  - a visible log in the omnihand window of what was sent and received;
+  - passwords and other sensitive clips are never passed to the bridge.
+- **Relation to §6.4:** the bridge is the transport; "Bring your own AI"
+  later uses the same link to ask the strongest device.
 
 ## 7. Repo layout (Phase 0)
 
