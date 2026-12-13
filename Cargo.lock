@@ -663,7 +663,7 @@ dependencies = [
 
 [[package]]
 name = "clipd"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "core-app",
@@ -754,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "core-app"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -773,7 +773,7 @@ dependencies = [
 
 [[package]]
 name = "core-clip"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "core-crypto"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -833,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "core-net"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "core-crypto",
@@ -3763,7 +3763,7 @@ dependencies = [
 
 [[package]]
 name = "omnihand-tray"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "block2",
