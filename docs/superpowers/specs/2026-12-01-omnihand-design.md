@@ -192,6 +192,17 @@ details change often, so check them again when Phase 4 starts):
   password manager marks as sensitive unless *Also sync passwords* is on on
   both devices.
 
+**The phone as a control and paste point (owner, 2026-12-13).** With 2g a
+phone is one more device in the user's group, so Phase 4 (iPhone) and Phase 5
+(Android) also cover:
+- **Paste anywhere on the phone:** the omnihand keyboard pastes the latest
+  copy from any of the user's devices into any app or web page.
+- **Send from any app or the browser** through the share sheet / share target.
+- **Control from the phone:** see the device list and who is syncing, pause
+  and resume, "Send clipboard to <device>", and the per-device switches of 2g
+  ("Receives my copies automatically", "Also receives my passwords").
+- A device **without** omnihand still uses the QR web page (Phase 9).
+
 ### 6.4 Bring your own AI — Phase 6 (owner, 2026-12-08)
 
 An optional AI add-on: off by default, outside the core, the same for every
