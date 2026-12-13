@@ -27,7 +27,7 @@ pub const ONLINE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Nonzero on purpose: 0 is what QUIC sends when a connection is merely dropped.
 pub(crate) const CLOSE_OK: u32 = 1;
 /// Close code: receiver hit an error (bad frame and similar).
-const CLOSE_ERROR: u32 = 2;
+pub(crate) const CLOSE_ERROR: u32 = 2;
 /// Close code: the other device is not paired with us.
 pub(crate) const CLOSE_REFUSED: u32 = 3;
 /// Close code: the request cannot be answered now (e.g. a pairing attempt while

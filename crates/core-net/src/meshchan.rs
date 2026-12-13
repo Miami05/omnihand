@@ -19,7 +19,7 @@ use tokio::time::timeout;
 
 use crate::clipchan::{RefusedByPeer, closed_as_refused};
 use crate::frame;
-use crate::node::{Accepted, CLOSE_OK, CLOSE_REFUSED, Node};
+use crate::node::{Accepted, CLOSE_ERROR, CLOSE_OK, CLOSE_REFUSED, Node};
 use crate::pairchan::{PAIR_TIMEOUT, clean_name};
 
 /// Application protocol identifier for the mesh channel.
@@ -79,6 +79,9 @@ impl Node {
     /// any more fails with [`crate::is_refusal`]; one without the mesh channel
     /// (an older version) fails with a plain error.
     pub async fn send_mesh(&self, to: EndpointId, msgs: &[MeshMsg]) -> anyhow::Result<()> {
+        if msgs.len() > MAX_MESSAGES {
+            bail!("too many mesh messages in one batch (max {MAX_MESSAGES})");
+        }
         timeout(PAIR_TIMEOUT, async {
             let conn = self
                 .ep
@@ -123,6 +126,7 @@ impl Accepted {
         let conn = self.conn;
         timeout(PAIR_TIMEOUT, async {
             if conn.alpn() != MESH_ALPN {
+                conn.close(VarInt::from_u32(CLOSE_ERROR), b"not the mesh channel");
                 bail!("peer did not ask for the mesh channel");
             }
             let peer = conn.remote_id();
@@ -160,7 +164,6 @@ mod tests {
     use super::*;
     use crate::Node;
     use crate::clipchan::is_refusal;
-    use crate::pairchan::PAIR_TIMEOUT;
 
     const LIMIT: Duration = Duration::from_secs(20);
 
@@ -227,12 +230,26 @@ mod tests {
             .unwrap();
         a.add_addr(b.addr());
         let b_id = b.endpoint_id();
+        // Like a real peer, B runs an accept loop (it never sees the mesh
+        // connection: the handshake fails on the protocol mismatch).
+        let accept_loop = tokio::spawn(async move { while b.accept().await.is_some() {} });
+        let started = std::time::Instant::now();
         let r = tokio::time::timeout(
-            PAIR_TIMEOUT + Duration::from_secs(5),
+            Duration::from_secs(5),
             a.send_mesh(b_id, &[MeshMsg::Forget { id: id(6) }]),
         )
         .await
-        .expect("must end within the bound");
+        .expect("a protocol mismatch must fail fast");
         assert!(r.is_err());
+        eprintln!("mismatch failed after {:?}", started.elapsed());
+        accept_loop.abort();
+    }
+
+    #[tokio::test]
+    async fn too_many_messages_are_rejected_locally() {
+        let a = Node::bind(false).await.unwrap();
+        let msgs = vec![MeshMsg::Forget { id: id(6) }; MAX_MESSAGES + 1];
+        let err = a.send_mesh(id(7), &msgs).await.unwrap_err();
+        assert!(err.to_string().contains("too many"), "{err:#}");
     }
 }
