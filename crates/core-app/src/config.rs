@@ -463,6 +463,167 @@ impl Settings {
     }
 }
 
+/// Whose device a paired device is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    Mine,
+    Others,
+    Unasked,
+}
+
+/// What a paired device may do: whose it is, and its two switches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceTrust {
+    pub owner: Owner,
+    pub auto: bool,
+    pub passwords: bool,
+}
+
+impl DeviceTrust {
+    pub fn mine() -> Self {
+        Self {
+            owner: Owner::Mine,
+            auto: true,
+            passwords: true,
+        }
+    }
+
+    pub fn others() -> Self {
+        Self {
+            owner: Owner::Others,
+            auto: false,
+            passwords: false,
+        }
+    }
+
+    pub fn unasked() -> Self {
+        Self {
+            owner: Owner::Unasked,
+            auto: false,
+            passwords: false,
+        }
+    }
+}
+
+/// Per-device trust switches and "forgotten" marks, in `<dir>/trust`. One line
+/// per device: `<id> owner=mine|others|unasked auto=0|1 passwords=0|1`, or
+/// `<id> forgotten`. A device without a line (an old pairing) is `mine()`; a
+/// broken line is never more trusting than it says (see [`Trust::parse`]).
+#[derive(Debug, Default)]
+pub struct Trust {
+    devices: Vec<(EndpointId, DeviceTrust)>,
+    forgotten: Vec<EndpointId>,
+}
+
+impl Trust {
+    const FILE: &'static str = "trust";
+
+    pub fn load(dir: &Path) -> anyhow::Result<Self> {
+        let path = dir.join(Self::FILE);
+        match fs::read_to_string(&path) {
+            Ok(text) => Ok(Self::parse(&text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+        }
+    }
+
+    /// Lines without a valid id are skipped. In a device line, a missing or
+    /// broken owner reads as `Unasked` and a missing or broken switch as off.
+    fn parse(text: &str) -> Self {
+        let mut t = Self::default();
+        for line in text.lines() {
+            let mut words = line.split_whitespace();
+            let Some(id) = words.next().and_then(|w| w.parse::<EndpointId>().ok()) else {
+                continue;
+            };
+            let rest: Vec<&str> = words.collect();
+            if rest == ["forgotten"] {
+                t.mark_forgotten(id);
+                continue;
+            }
+            let mut d = DeviceTrust::unasked();
+            for w in rest {
+                match w.split_once('=') {
+                    Some(("owner", "mine")) => d.owner = Owner::Mine,
+                    Some(("owner", "others")) => d.owner = Owner::Others,
+                    Some(("auto", v)) => d.auto = v == "1",
+                    Some(("passwords", v)) => d.passwords = v == "1",
+                    _ => {}
+                }
+            }
+            t.set(id, d);
+        }
+        t
+    }
+
+    fn render(&self) -> String {
+        let mut out = String::new();
+        for (id, d) in &self.devices {
+            let owner = match d.owner {
+                Owner::Mine => "mine",
+                Owner::Others => "others",
+                Owner::Unasked => "unasked",
+            };
+            out.push_str(&format!(
+                "{id} owner={owner} auto={} passwords={}\n",
+                u8::from(d.auto),
+                u8::from(d.passwords)
+            ));
+        }
+        for id in &self.forgotten {
+            out.push_str(&format!("{id} forgotten\n"));
+        }
+        out
+    }
+
+    fn save(&self, dir: &Path) -> anyhow::Result<()> {
+        write_private(&dir.join(Self::FILE), &self.render())
+    }
+
+    /// Loads, changes and saves as one step under the files lock (like
+    /// [`Paired::update`]). Not saved if `change` returns `false`.
+    pub fn update<T>(dir: &Path, change: impl FnOnce(&mut Self) -> (T, bool)) -> anyhow::Result<T> {
+        let _guard = files_lock(dir)?;
+        let mut trust = Self::load(dir)?;
+        let (out, save) = change(&mut trust);
+        if save {
+            trust.save(dir)?;
+        }
+        Ok(out)
+    }
+
+    /// A device with no line is an old pairing: `mine()`.
+    pub fn get(&self, id: &EndpointId) -> DeviceTrust {
+        self.devices
+            .iter()
+            .find(|(i, _)| i == id)
+            .map_or_else(DeviceTrust::mine, |(_, d)| *d)
+    }
+
+    pub fn set(&mut self, id: EndpointId, trust: DeviceTrust) {
+        self.remove(&id);
+        self.devices.push((id, trust));
+    }
+
+    pub fn remove(&mut self, id: &EndpointId) {
+        self.devices.retain(|(i, _)| i != id);
+    }
+
+    pub fn mark_forgotten(&mut self, id: EndpointId) {
+        if !self.is_forgotten(&id) {
+            self.forgotten.push(id);
+        }
+    }
+
+    pub fn is_forgotten(&self, id: &EndpointId) -> bool {
+        self.forgotten.contains(id)
+    }
+
+    pub fn clear_forgotten(&mut self, id: &EndpointId) {
+        self.forgotten.retain(|i| i != id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -649,6 +810,83 @@ passwords=on"
         let gone = Paired::update(&d, |l| (l.remove("dev3"), true)).unwrap();
         assert_eq!(gone, 1);
         assert!(!Paired::load(&d).unwrap().contains(&id(3)));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn trust_defaults_to_mine_for_old_pairings() {
+        let d = std::env::temp_dir().join(format!("omnihand-trust0-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        assert_eq!(Trust::load(&d).unwrap().get(&id(1)), DeviceTrust::mine());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn trust_round_trips() {
+        let d = std::env::temp_dir().join(format!("omnihand-trust1-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let half = DeviceTrust {
+            owner: Owner::Mine,
+            auto: true,
+            passwords: false,
+        };
+        Trust::update(&d, |t| {
+            t.set(id(1), DeviceTrust::others());
+            t.set(id(2), half);
+            t.set(id(4), DeviceTrust::unasked());
+            t.mark_forgotten(id(3));
+            ((), true)
+        })
+        .unwrap();
+        let t = Trust::load(&d).unwrap();
+        assert_eq!(t.get(&id(1)), DeviceTrust::others());
+        assert_eq!(t.get(&id(2)), half);
+        assert_eq!(t.get(&id(4)), DeviceTrust::unasked());
+        assert!(t.is_forgotten(&id(3)) && !t.is_forgotten(&id(1)));
+        Trust::update(&d, |t| {
+            t.remove(&id(1));
+            t.clear_forgotten(&id(3));
+            ((), true)
+        })
+        .unwrap();
+        let t = Trust::load(&d).unwrap();
+        assert_eq!(t.get(&id(1)), DeviceTrust::mine(), "no line any more");
+        assert!(!t.is_forgotten(&id(3)));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn broken_trust_line_is_not_more_trusting() {
+        let t = Trust::parse(&format!(
+            "{} owner=others auto=banana\n{} owner=banana auto=1 passwords=1\nnot-a-key owner=mine\n",
+            id(1),
+            id(2)
+        ));
+        assert_eq!(t.get(&id(1)), DeviceTrust::others());
+        assert_eq!(t.get(&id(2)).owner, Owner::Unasked);
+    }
+
+    #[test]
+    fn trust_updates_do_not_race() {
+        let d = std::env::temp_dir().join(format!("omnihand-trust2-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let threads: Vec<_> = (1..=8u8)
+            .map(|n| {
+                let d = d.clone();
+                std::thread::spawn(move || {
+                    Trust::update(&d, |t| {
+                        t.set(id(n), DeviceTrust::others());
+                        ((), true)
+                    })
+                    .unwrap()
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let t = Trust::load(&d).unwrap();
+        assert!((1..=8u8).all(|n| t.get(&id(n)) == DeviceTrust::others()));
         fs::remove_dir_all(&d).unwrap();
     }
 
