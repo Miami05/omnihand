@@ -1166,3 +1166,116 @@ async fn held_suspect_and_last_app_show_in_status() -> anyhow::Result<()> {
     stop(&[&a, &b]);
     Ok(())
 }
+
+/// A device restarted while its session ran (app quit hard, sleep, network
+/// change): its old connection looks alive to the other side until QUIC's idle
+/// timeout. Its new connection must replace the old session at once instead of
+/// being turned away as "busy with another device" for about 30 s.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_device_is_taken_back_at_once() -> anyhow::Result<()> {
+    // Roles by key, so that B is the one that dials A (smaller key dials).
+    let mut dirs: Vec<(EndpointId, PathBuf)> = ["comeback-1", "comeback-2"]
+        .iter()
+        .map(|n| {
+            let d = fresh_dir(n);
+            (config::device_key(&d).unwrap().public(), d)
+        })
+        .collect();
+    dirs.sort_by(|x, y| x.0.as_bytes().cmp(y.0.as_bytes()));
+    let mut b = start_dev(
+        dirs[0].1.clone(),
+        options("comeback-b"),
+        TestClip::default(),
+    )?;
+    let mut a = start_dev(
+        dirs[1].1.clone(),
+        options("comeback-a"),
+        TestClip::default(),
+    )?;
+    pair(&a, &b).await?;
+    assert!(connected(&mut a, &mut b).await);
+
+    // The "restarted" B: same key and paired list, new engine and connection.
+    // The old engine keeps running, so to A its connection still looks alive.
+    let again = fresh_dir("comeback-b2");
+    for entry in std::fs::read_dir(&b.dir)? {
+        let path = entry?.path();
+        let lock = path.extension().is_some_and(|e| e == "lock");
+        if path.is_file() && !lock {
+            std::fs::copy(&path, again.join(path.file_name().unwrap()))?;
+        }
+    }
+    let mut b2 = start_dev(again, options("comeback-b"), TestClip::default())?;
+    assert_eq!(b2.id, b.id);
+    // Tests run without discovery: tell the new engine where A is, as pairing
+    // did for the old one.
+    b2.handle.add_addr(a.handle.endpoint_addr().await?);
+    let aid = a.id;
+    assert!(
+        wait_status(&mut b2, 10, |s| s.connected_id == Some(aid)).await,
+        "A takes the restarted device back within seconds, not after the idle timeout"
+    );
+    // The old engine is gone in real life; here it is stopped now, so the two
+    // copies of B do not keep replacing each other.
+    b.handle.shutdown(Duration::from_secs(10))?;
+    assert!(wait_status(&mut b2, 30, |s| s.connected_id == Some(aid)).await);
+    b2.clip.copy("after the restart");
+    assert!(wait_clip(&a.clip, "after the restart").await);
+    stop(&[&a, &b, &b2]);
+    Ok(())
+}
+
+/// The take-over is only for the session's own device: another paired device
+/// that connects during a session is turned away ("busy"), and the running
+/// session is not interrupted by it.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_paired_device_gets_busy_during_a_session() -> anyhow::Result<()> {
+    // Roles by key, so that C dials A (smaller key dials) while A syncs with B.
+    let mut dirs: Vec<(EndpointId, PathBuf)> = ["other-1", "other-2", "other-3"]
+        .iter()
+        .map(|n| {
+            let d = fresh_dir(n);
+            (config::device_key(&d).unwrap().public(), d)
+        })
+        .collect();
+    dirs.sort_by(|x, y| x.0.as_bytes().cmp(y.0.as_bytes()));
+    let start =
+        |i: usize, name: &str| start_dev(dirs[i].1.clone(), options(name), TestClip::default());
+    let mut c = start(0, "other-c")?;
+    let mut b = start(1, "other-b")?;
+    let mut a = start(2, "other-a")?;
+    pair(&a, &b).await?;
+    assert!(connected(&mut a, &mut b).await);
+    let bid = b.id;
+    // Records any moment A was not with B (another peer, or no peer at all).
+    let left_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watcher = {
+        let mut rx = a.handle.subscribe();
+        let left_b = left_b.clone();
+        tokio::spawn(async move {
+            while rx.changed().await.is_ok() {
+                if rx.borrow_and_update().connected_id != Some(bid) {
+                    left_b.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        })
+    };
+    pair(&a, &c).await?;
+    // C keeps dialling for a while; A must stay with B the whole time.
+    let aid = a.id;
+    assert!(
+        !wait_status(&mut c, 8, |s| s.connected_id == Some(aid)).await,
+        "another device must not take over A's session"
+    );
+    watcher.abort();
+    assert!(
+        !left_b.load(std::sync::atomic::Ordering::SeqCst),
+        "A's session with B was interrupted"
+    );
+    assert_eq!(a.handle.status().connected_id, Some(bid));
+    // The session with B still works.
+    b.clip.copy("still with B");
+    assert!(wait_clip(&a.clip, "still with B").await);
+    stop(&[&a, &b, &c]);
+    Ok(())
+}

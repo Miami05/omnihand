@@ -157,7 +157,10 @@ pub async fn run_sync_events<C: Clipboard>(
     let mut ctl_open = true;
     // ClipRx::recv is not cancel-safe, so it gets its own task feeding a channel.
     let (incoming_tx, mut incoming) = mpsc::channel(16);
-    let reader = tokio::spawn(async move {
+    // Stopped when this function returns or is dropped mid-way (a session
+    // replaced by the same device connecting again), so the old connection
+    // does not linger until its idle timeout.
+    let reader = AbortOnDrop(tokio::spawn(async move {
         loop {
             let msg = rx.recv().await;
             let done = !matches!(msg, Ok(Some(_)));
@@ -165,7 +168,7 @@ pub async fn run_sync_events<C: Clipboard>(
                 break;
             }
         }
-    });
+    }));
 
     let mut guard = LoopGuard::default();
     // What is on the clipboard now is marked as seen, never sent. If it cannot be
@@ -180,7 +183,7 @@ pub async fn run_sync_events<C: Clipboard>(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Tell the peer whether it may send us passwords.
     if let Err(e) = tx.announce(now_ctl.passwords).await {
-        reader.abort();
+        reader.0.abort();
         tx.close();
         return Err(e);
     }
@@ -342,7 +345,7 @@ pub async fn run_sync_events<C: Clipboard>(
         }
         tokio::time::sleep(WIPE_RETRY / 5).await;
     }
-    reader.abort();
+    reader.0.abort();
     tx.close();
     result
 }
@@ -458,6 +461,15 @@ impl Outbox<'_> {
         if let Some(events) = &self.events {
             let _ = events.send(event);
         }
+    }
+}
+
+/// A spawned task that is stopped when its handle goes away.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
