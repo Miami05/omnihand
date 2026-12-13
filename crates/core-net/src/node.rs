@@ -50,11 +50,23 @@ impl Node {
     /// Starts a peer with a fixed device key (`None` = a fresh random one), so the
     /// device keeps the same identity across restarts.
     pub async fn bind_with(key: Option<SecretKey>, relay: bool) -> anyhow::Result<Node> {
-        let mut builder = Endpoint::builder(presets::N0).alpns(vec![
+        let alpns = vec![
             ALPN.to_vec(),
             crate::clipchan::CLIP_ALPN.to_vec(),
             crate::pairchan::PAIR_ALPN.to_vec(),
-        ]);
+            crate::meshchan::MESH_ALPN.to_vec(),
+        ];
+        Self::bind_with_alpns(key, relay, alpns).await
+    }
+
+    /// Like [`Node::bind_with`], offering only `alpns` (tests: a device that
+    /// predates a protocol).
+    pub(crate) async fn bind_with_alpns(
+        key: Option<SecretKey>,
+        relay: bool,
+        alpns: Vec<Vec<u8>>,
+    ) -> anyhow::Result<Node> {
+        let mut builder = Endpoint::builder(presets::N0).alpns(alpns);
         if let Some(key) = key {
             builder = builder.secret_key(key);
         }
@@ -174,8 +186,8 @@ pub struct Accepted {
 }
 
 impl Accepted {
-    /// The protocol the peer asked for ([`ALPN`], [`crate::CLIP_ALPN`] or
-    /// [`crate::PAIR_ALPN`]).
+    /// The protocol the peer asked for ([`ALPN`], [`crate::CLIP_ALPN`],
+    /// [`crate::PAIR_ALPN`] or [`crate::MESH_ALPN`]).
     pub fn alpn(&self) -> &[u8] {
         self.conn.alpn()
     }
