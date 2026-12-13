@@ -37,7 +37,7 @@ Tauri 2 (+ new `tauri-plugin-global-shortcut = "2"`).
   failure stays fail-closed (sensitive), as today.
 - Look-check runs only when the source app is a browser. Known keys apply to every app.
 - Pause 60 s = 60 seconds exactly. Held Suspect item lives 120 s exactly.
-- Shortcut: `CmdOrCtrl+Alt+P` (Ctrl+Alt+P on Windows, ⌘⌥P on macOS).
+- Shortcut: Ctrl+Shift+Alt+P on Windows, ⌘⇧⌥P on macOS (was Ctrl+Alt+P; AltGr clash).
 - Notification copy (exact): `Held back: looks like a password - open omnihand to send it`.
   Tray item (exact): `Send held copy as normal text`.
 - Gate for every task: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,

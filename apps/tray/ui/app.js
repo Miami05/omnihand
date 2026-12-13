@@ -36,6 +36,13 @@ let lastSeq = 0;
 // Forget asks for a second click within 4 s: { id, until } of the armed one.
 let forgetArmed = null;
 
+// A timed "Pause 60 s" counts down here too.
+function showPauseLeft(left) {
+  const pauseLeft = $("pause-left");
+  pauseLeft.hidden = !left;
+  pauseLeft.textContent = left || "";
+}
+
 function render(s) {
   if (typeof s.seq === "number") {
     if (s.seq < lastSeq) return;
@@ -69,6 +76,11 @@ function render(s) {
 
   // A copy that looks like a password is held back (the text is never here).
   $("held").hidden = !s.held_suspect;
+  // Nothing is sent while paused: the button waits for the pause to end.
+  $("send-held").disabled = !!s.paused;
+  $("held-paused").hidden = !s.paused;
+
+  showPauseLeft(s.pause_left);
 
   // "Never sync copies from...": app ids, set with textContent.
   const ignored = $("ignored");
@@ -304,4 +316,7 @@ $("tab-enter").addEventListener("click", () => {
 });
 
 listen("status", (event) => render(event.payload));
+// The countdown ticks every second on its own event: only this line changes,
+// so buttons in the lists keep their keyboard focus.
+listen("pause_left", (event) => showPauseLeft(event.payload));
 invoke("status").then(render).catch((e) => say(String(e), true));

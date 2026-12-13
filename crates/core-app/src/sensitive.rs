@@ -60,13 +60,40 @@ fn parse_bundle_id(out: &str) -> Option<String> {
     })
 }
 
-/// The foreground app if it can be identified, otherwise the clipboard owner.
+/// How careful a copy from this app must be treated: 2 = password app or
+/// Edge's password page, 1 = browser (look-check), 0 = anything else.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn first_app(
-    foreground: impl FnOnce() -> Option<FrontApp>,
-    owner: impl FnOnce() -> Option<FrontApp>,
-) -> Option<FrontApp> {
-    foreground().or_else(owner)
+fn risk(a: &FrontApp) -> u8 {
+    if classify::is_password_app(&a.id)
+        || classify::is_edge_password_page(&a.id, a.title.as_deref().unwrap_or(""))
+    {
+        2
+    } else if classify::is_browser(&a.id) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Which app a copy is attributed to: the foreground app and the clipboard owner
+/// (the app that wrote the clip) are both asked, and the riskier one wins. The
+/// owner closes the gap when the user switches window right after copying (the
+/// foreground is read up to one poll later); the foreground keeps the window
+/// title, which the owner's hidden clipboard window does not have. On a tie the
+/// owner wins if it is another app (it really wrote the clip), else the
+/// foreground (same app, with its title).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pick_app(foreground: Option<FrontApp>, owner: Option<FrontApp>) -> Option<FrontApp> {
+    match (foreground, owner) {
+        (Some(f), Some(o)) => {
+            if risk(&f) > risk(&o) || (risk(&f) == risk(&o) && f.id == o.id) {
+                Some(f)
+            } else {
+                Some(o)
+            }
+        }
+        (f, o) => f.or(o),
+    }
 }
 
 /// Remembers which app was in front when the clipboard last changed.
@@ -256,14 +283,12 @@ mod imp {
     /// title is read only for browsers, with plain `GetWindowTextW` (no UI Automation).
     #[allow(clippy::result_unit_err)] // keeps the same signature as macOS
     pub fn frontmost_app() -> Result<Option<super::FrontApp>, ()> {
-        // The foreground window wins; the clipboard owner only if that cannot be
-        // identified (null window, or a process we may not open).
+        // Both the foreground window and the clipboard owner are asked; the
+        // riskier app wins (see `pick_app`).
         // SAFETY: plain queries, no pointers involved.
-        let found = super::first_app(
-            || identify(unsafe { GetForegroundWindow() }),
-            || identify(unsafe { GetClipboardOwner() }),
-        );
-        Ok(found)
+        let foreground = identify(unsafe { GetForegroundWindow() });
+        let owner = identify(unsafe { GetClipboardOwner() });
+        Ok(super::pick_app(foreground, owner))
     }
 
     /// The app behind a window, with its title when it is a browser.
@@ -428,14 +453,50 @@ mod tests {
             id: id.into(),
             title: None,
         };
-        let owner_only = first_app(|| None, || Some(app("keepassxc.exe")));
-        assert_eq!(owner_only, Some(app("keepassxc.exe")));
-        let both = first_app(
-            || Some(app("code.exe")),
-            || panic!("must not ask the owner"),
+        assert_eq!(
+            pick_app(None, Some(app("keepassxc.exe"))),
+            Some(app("keepassxc.exe"))
         );
-        assert_eq!(both, Some(app("code.exe")));
-        assert_eq!(first_app(|| None, || None), None);
+        assert_eq!(pick_app(Some(app("code.exe")), None), Some(app("code.exe")));
+        assert_eq!(pick_app(None, None), None);
+    }
+
+    /// Copy, then switch window before the next poll: the clipboard owner still
+    /// says where the copy came from.
+    #[test]
+    fn copy_then_switch_is_attributed_to_the_riskier_app() {
+        let app = |id: &str, title: Option<&str>| FrontApp {
+            id: id.into(),
+            title: title.map(Into::into),
+        };
+        // Copied in KeePassXC, switched to VS Code: still a password app.
+        let got = pick_app(
+            Some(app("code.exe", None)),
+            Some(app("keepassxc.exe", None)),
+        );
+        assert_eq!(got.map(|a| a.id).as_deref(), Some("keepassxc.exe"));
+        // Copied in Edge (any page), switched to Word: the browser look-check applies.
+        let got = pick_app(
+            Some(app("winword.exe", None)),
+            Some(app("msedge.exe", Some(""))),
+        );
+        assert_eq!(got.map(|a| a.id).as_deref(), Some("msedge.exe"));
+        // Copied on Edge's settings page: the foreground keeps the page title.
+        let settings = app("msedge.exe", Some("Settings - Personal - Microsoft Edge"));
+        let got = pick_app(Some(settings.clone()), Some(app("msedge.exe", Some(""))));
+        assert_eq!(got, Some(settings));
+        // Copied in Notepad, switched to KeePassXC: held as a password (safe side).
+        let got = pick_app(
+            Some(app("keepassxc.exe", None)),
+            Some(app("notepad.exe", None)),
+        );
+        assert_eq!(got.map(|a| a.id).as_deref(), Some("keepassxc.exe"));
+        // Two ordinary apps: the owner really wrote the clip.
+        let got = pick_app(
+            Some(app("winword.exe", None)),
+            Some(app("notepad.exe", None)),
+        );
+        assert_eq!(got.map(|a| a.id).as_deref(), Some("notepad.exe"));
     }
 
     #[test]

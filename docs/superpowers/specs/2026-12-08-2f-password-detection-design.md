@@ -124,7 +124,13 @@ Pure, platform-neutral function, unit-tested with a table of examples.
    `sk-` (OpenAI-style length), `AKIA` + 16, `xox[abprs]-`, JWT (`eyJ…` with two
    dots), `-----BEGIN … PRIVATE KEY-----`.
 3. **Browser copy → Suspect if:** one token, 8–64 chars, ≥ 3 character classes,
-   Shannon entropy ≥ 3.0 bits/char and ≥ 32 bits total.
+   Shannon entropy ≥ 2.7 bits/char (was 3.0; PR #16) and ≥ 32 bits total.
+   Generated passphrases and Apple's 6-6-6 shape are Suspect before the allow list.
+   Measured on 4,000 random passwords per length (PR #16): at most 1 % pass as
+   Normal at 12 chars or with symbols, at most 0.5 % at 14-20 chars
+   (`each_password_length_is_almost_always_suspect`). Known gaps: passwords under
+   about 11 chars, passwords with only two character kinds, and all-lower-case
+   word phrases without a number.
 Thresholds are starting values; the builder tunes them against the example table,
 which must include the false-alarm cases from the research (voucher codes, UUIDs,
 Git SHAs, tracking numbers, IBANs, camelCase identifiers, German nouns).
@@ -142,7 +148,7 @@ Git SHAs, tracking numbers, IBANs, camelCase identifiers, German nouns).
   "Never sync copies from…" with remove buttons.
 - **Exclude this app:** offered for the app of the **last copy** (the tray itself is
   in front when clicked), e.g. "Exclude Notepad++".
-- **Pause 60 s:** tray item + global shortcut (default Ctrl+Alt+P / ⌘⌥P; if taken,
+- **Pause 60 s:** tray item + global shortcut (default Ctrl+Shift+Alt+P / ⌘⇧⌥P, changed from Ctrl+Alt+P because AltGr is Ctrl+Alt on German layouts and ⌘⌥P is Finder's; if taken,
   the window says so). Existing Pause stays as the indefinite pause.
 
 ### 5.8 Wire and receiver
@@ -168,14 +174,14 @@ SECURITY.md updated; release notes.
 ## 7. Decided vs left to the builder
 **Decided by owner:** full scope incl. extras (3–4 weeks); held-back button = send as
 normal text (A); browsers-only look-check; no UIA / Screen Recording.
-**Calls made by Claude (correctable):** Suspect + passwords on → sent marked as
+**Builder's calls (correctable):** Suspect + passwords on → sent marked as
 password; 2-minute memory-only hold of the latest item; no notification for
-Ignored; shortcut Ctrl+Alt+P / ⌘⌥P; fail closed on app lookup errors; known keys
+Ignored; shortcut Ctrl+Shift+Alt+P / ⌘⇧⌥P; fail closed on app lookup errors; known keys
 are Suspect (not Sensitive) so a false match can still be sent.
 **Left to the builder:** exact exe names/bundle ids, Edge titles, thresholds,
 module layout, config format details.
 
-### 7.1 Builder-check answers (calls made by Claude, correctable)
+### 7.1 Builder-check answers (builder's calls, correctable)
 1. **Where the verdict lives:** core-clip gets a `Verdict` enum (`Normal`,
    `Sensitive`, `Suspect`, `Ignored`) and `Clipboard::classify(&text, app)` with a
    default that maps `is_sensitive()` → Sensitive/Normal, so existing fakes keep

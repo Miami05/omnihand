@@ -268,7 +268,7 @@ omnihand/
 the target pair; open source on GitHub `Miami05`; solo; work on both the
 Windows laptop and the Mac.
 
-**Calls made by Claude (correctable):** working name `omnihand`; repo private
+**Builder's calls (correctable):** working name `omnihand`; repo private
 until Phase 2 works, then public; MIT/Apache-2.0; Mac before iPhone (desktop
 pair proves the core first); GNU toolchain locally, MSVC in CI; iroh for
 transport; Tauri for desktop UI.

@@ -1142,6 +1142,9 @@ async fn serve<C: EngineClipboard>(
     let me = node.endpoint_id();
     let mut round = 0usize;
     let mut refused = Refused::default();
+    // A paired device that connected again during its own session: taken
+    // first in the next round, before dialling or waiting.
+    let mut comeback: Option<Accepted> = None;
     'rounds: loop {
         // Re-read the list every time: a device removed with  clipd forget  (or
         // newly paired) counts at once, without restarting sync.
@@ -1174,7 +1177,14 @@ async fn serve<C: EngineClipboard>(
             .any(|d| me.as_bytes() < d.id.as_bytes() && !trusted(&paired, &d.id));
         let retry_at = refused.next_end(now);
         round = round.wrapping_add(1);
-        let (tx, rx) = {
+        let (tx, rx) = 'pick: {
+            if let Some(conn) = comeback.take() {
+                let fresh = config::Paired::load(dir)?;
+                match conn.clip_channel_from(|id| trusted(&fresh, id)).await {
+                    Ok(ch) => break 'pick ch,
+                    Err(e) => eprintln!("{}", printable(&format!("{e:#}"))),
+                }
+            }
             // Pinned outside the accept loop, so incoming attempts (even refused
             // ones) do not restart the dialling; dropped before the session starts.
             let mut dialing = std::pin::pin!(dial_any(node, &dial, round));
@@ -1245,8 +1255,13 @@ async fn serve<C: EngineClipboard>(
             _ = watch_peer(&link, status, &peer, peer_id) => Ok(()),
             _ = report_events(events, status, &peer) => Ok(()),
             // One peer at a time: others are turned away at once ("busy"), so
-            // their dial fails instead of waiting in a queue.
-            _ = turn_away_others(&mut incoming) => Ok(()),
+            // their dial fails instead of waiting in a queue. The same peer
+            // coming back replaces this (dead) session.
+            conn = turn_away_others(&mut incoming, peer_id) => {
+                eprintln!("{peer} connected again - replacing the old connection");
+                comeback = Some(conn);
+                Ok(())
+            }
         };
         // The untrusted branch drops the session before it can clean up.
         clip.wipe_secret();
@@ -1270,7 +1285,10 @@ async fn serve<C: EngineClipboard>(
                 Err(e) => eprintln!("lost {peer}: {}", printable(&format!("{e:#}"))),
             }
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // A device that came back is waiting on its connection: take it now.
+        if comeback.is_none() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
     }
 }
 
@@ -1337,10 +1355,18 @@ async fn report_events(
     std::future::pending().await
 }
 
-/// Turns away every clip connection that arrives (during a session). Never
-/// returns, also not when the queue closes (the session ends on its own).
-async fn turn_away_others(incoming: &mut mpsc::Receiver<Accepted>) {
+/// Turns away every clip connection from another device that arrives during a
+/// session. Returns a new connection from the session's own device: it was
+/// restarted (app, sleep, network change) and its old connection is dead, but
+/// QUIC would only notice that after its idle timeout (about 30 s of "busy").
+/// The device id is proven by its key in the handshake, so no other device can
+/// take over a session this way. Never returns otherwise, also not when the
+/// queue closes (the session ends on its own).
+async fn turn_away_others(incoming: &mut mpsc::Receiver<Accepted>, peer: EndpointId) -> Accepted {
     while let Some(conn) = incoming.recv().await {
+        if conn.remote_id() == peer {
+            return conn;
+        }
         conn.turn_away("busy with another device");
     }
     std::future::pending().await
