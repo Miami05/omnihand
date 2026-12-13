@@ -8,7 +8,7 @@ that could read what you copy.
 
 *Formerly **clipmesh**. Renamed in v0.1.1, because several other projects already use that name.*
 
-**Status: v0.1 alpha.** Text syncs between two paired computers (Windows ↔ macOS). This is
+**Status: v0.2 alpha.** Text syncs between two paired computers (Windows ↔ macOS). This is
 Phase 2 of a [16-phase roadmap](docs/superpowers/specs/2026-12-01-omnihand-design.md) toward full
 continuity across Windows, macOS, iPhone and Android: files, then screens.
 
@@ -18,8 +18,8 @@ Download the installer from the [latest release](https://github.com/Miami05/omni
 
 | System | File |
 |---|---|
-| Windows 10/11 (64-bit) | `omnihand_0.1.1_x64-setup.exe` (installs for your user, no admin needed) |
-| macOS 11 or later (Apple silicon and Intel) | `omnihand_0.1.1_universal.dmg` |
+| Windows 10/11 (64-bit) | `omnihand_0.2.0_x64-setup.exe` (installs for your user, no admin needed) |
+| macOS 11 or later (Apple silicon and Intel) | `omnihand_0.2.0_universal.dmg` |
 
 The builds are **not signed** yet, so both systems warn once:
 
@@ -29,8 +29,8 @@ The builds are **not signed** yet, so both systems warn once:
   *"omnihand" was blocked…*, and click **Open Anyway**.
 
 You can check the download against `SHA256SUMS.txt` in the release:
-`certutil -hashfile omnihand_0.1.1_x64-setup.exe SHA256` (Windows) or
-`shasum -a 256 omnihand_0.1.1_universal.dmg` (macOS).
+`certutil -hashfile omnihand_0.2.0_x64-setup.exe SHA256` (Windows) or
+`shasum -a 256 omnihand_0.2.0_universal.dmg` (macOS).
 
 ## Use
 
@@ -95,7 +95,7 @@ held copy lives in memory only, for 2 minutes, and omnihand never shows it.
 - iPhone only through a Mac (Apple's Universal Clipboard). No iPhone, Android or Linux app yet.
 - Each computer announces itself on its local network (device key only, no name), also on public
   Wi-Fi. A setting to turn this off is planned.
-- More in the [release notes](docs/release-notes/v0.1.1.md).
+- More in the [release notes](docs/release-notes/v0.2.0.md).
 
 ## How it works
 
