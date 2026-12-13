@@ -128,8 +128,8 @@ added 2026-12-13.*
 | # | What | Status |
 |---|---|---|
 | 2i | **Different networks:** sync works when the devices are on different networks, through the encrypted n0 relay | ✅ **Passed 2026-12-08** with v0.1.1: Mac on a phone hotspot, Windows on home Wi-Fi, copies in both directions |
-| 2f | **Browser passwords:** recognise passwords copied from the password managers of Edge, Chrome, Firefox and Safari, and from websites. Spec: `specs/2026-12-08-2f-password-detection-design.md`; plan: `plans/2026-12-08-2f-password-detection.md` | **in progress** (branch `2f-password-detection`; docs written, owner live checks open) |
-| 2g | **Several devices at once:** more than one paired device in a live session (today a third device waits) | after 2f |
+| 2f | **Browser passwords:** recognise passwords copied from the password managers of Edge, Chrome, Firefox and Safari, and from websites. Spec: `specs/2026-12-08-2f-password-detection-design.md`; plan: `plans/2026-12-08-2f-password-detection.md` | ✅ **Done 2026-12-13**, shipped in v0.2.0: PR #15 + #16 (review fixes, stricter look-check, reconnect fix); owner live checks on Mac and PC all passed (PR #17, 2f spec §8) |
+| 2g | **Several devices at once:** more than one paired device in a live session (today a third device waits) | **next** |
 | 2h | **Images** in the clipboard | after 2g |
 
 ### 6.2 Later additions (owner, 2026-12-04)
