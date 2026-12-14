@@ -341,6 +341,12 @@ struct Shared {
     /// way), so its refusals do not count (see [`INTRODUCED_GRACE`]). In
     /// memory only: after a restart refusals count as usual.
     introduced: Mutex<HashMap<EndpointId, std::time::Instant>>,
+    /// Devices introduced FROM here ("Also connect <new> with your other
+    /// devices"), and when. Such a device may still ask its user whether this
+    /// one is "my device" and refuse our news until answered, so a refusal
+    /// from it is tried again after [`REDIAL`] for a while (see
+    /// [`INTRODUCED_GRACE`]), not after [`MESH_RETRY`]. In memory only.
+    introducing: Mutex<HashMap<EndpointId, std::time::Instant>>,
 }
 
 /// How long refusals from a device we were introduced to do not count.
@@ -592,6 +598,7 @@ where
         mesh_edit: Mutex::new(()),
         flights: Arc::new(Flights::default()),
         introduced: Mutex::new(HashMap::new()),
+        introducing: Mutex::new(HashMap::new()),
         outbox_rev,
     });
     let (cmd, cmd_rx) = mpsc::unbounded_channel();
@@ -811,6 +818,11 @@ impl EngineHandle {
             mesh::introduce(&shared.dir, new)?
         };
         if n > 0 {
+            shared
+                .introducing
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(new, std::time::Instant::now());
             shared.outbox_rev.send_modify(|r| *r += 1);
         }
         Ok(n)
@@ -1673,7 +1685,7 @@ async fn serve(
     };
     let mut outbox_rev = shared.outbox_rev.subscribe();
     // Mesh deliveries running, one per device at most: (device, it took them).
-    let mut mesh_jobs: JoinSet<(EndpointId, bool)> = JoinSet::new();
+    let mut mesh_jobs: JoinSet<(EndpointId, Delivery)> = JoinSet::new();
     let mut paired_rev = shared.paired_rev.subscribe();
     let mut seen_rev = *paired_rev.borrow_and_update();
     let mut opening: JoinSet<Opening> = JoinSet::new();
@@ -1700,16 +1712,24 @@ async fn serve(
                 m.deliver_due(&mut mesh_jobs);
             }
             Some(done) = mesh_jobs.join_next_with_id(), if !mesh_jobs.is_empty() => {
-                let (task, took) = match done {
-                    Ok((task, (_, took))) => (task, took),
-                    Err(e) => (e.id(), false),
+                let (task, how) = match done {
+                    Ok((task, (_, how))) => (task, how),
+                    Err(e) => (e.id(), Delivery::Failed),
                 };
                 if let Some(id) = m.mesh_tasks.remove(&task) {
                     m.delivering.remove(&id);
-                    if took {
+                    match how {
                         // More may wait (a full batch, or queued meanwhile):
                         // the next round looks.
-                        m.mesh_due.remove(&id);
+                        Delivery::Took => {
+                            m.mesh_due.remove(&id);
+                        }
+                        // Introduced from here lately: it may still be asking
+                        // its user about us. Tried again soon.
+                        Delivery::Refused if m.introducing(&id) => {
+                            m.mesh_due.insert(id, tokio::time::Instant::now() + REDIAL);
+                        }
+                        Delivery::Refused | Delivery::Failed => {}
                     }
                 }
             }
@@ -2049,7 +2069,7 @@ impl Manager<'_> {
     /// waiting, is due, and has no delivery running. Each runs as a task of
     /// its own: a device that does not answer costs up to the mesh timeout,
     /// never this loop.
-    fn deliver_due(&mut self, jobs: &mut JoinSet<(EndpointId, bool)>) {
+    fn deliver_due(&mut self, jobs: &mut JoinSet<(EndpointId, Delivery)>) {
         let now = tokio::time::Instant::now();
         let due: Vec<EndpointId> = self
             .sessions
@@ -2082,9 +2102,9 @@ impl Manager<'_> {
             self.delivering.insert(id);
             let (node, dir) = (self.node.clone(), self.shared.dir.clone());
             let task = jobs.spawn(async move {
-                let took = deliver_mesh(&node, &dir, id).await;
+                let how = deliver_mesh(&node, &dir, id).await;
                 drop(ticket);
-                (id, took)
+                (id, how)
             });
             self.mesh_tasks.insert(task.id(), id);
         }
@@ -2094,6 +2114,17 @@ impl Manager<'_> {
     fn graced(&self, id: &EndpointId) -> bool {
         self.shared
             .introduced
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .is_some_and(|t| t.elapsed() < INTRODUCED_GRACE)
+    }
+
+    /// `id` was introduced from here lately: it may still be asking its user
+    /// whether this is "my device" (and refuse our news until then).
+    fn introducing(&self, id: &EndpointId) -> bool {
+        self.shared
+            .introducing
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(id)
@@ -2110,37 +2141,54 @@ impl Manager<'_> {
 
 /// How long a connected device that did not take its mesh messages (an older
 /// version without the mesh channel, or it refused) waits before the next try.
+/// A device introduced from here lately that refused is tried again after
+/// [`REDIAL`] instead (see [`Shared::introducing`]).
 const MESH_RETRY: Duration = Duration::from_secs(60);
 
-/// Sends `peer` its next batch of mesh messages; true if it took them (they
-/// are removed from the outbox). Anything else keeps them for a later try.
-async fn deliver_mesh(node: &Node, dir: &Path, peer: EndpointId) -> bool {
+/// How a mesh delivery ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Delivery {
+    /// The device took the batch (removed from the outbox).
+    Took,
+    /// The device refused us (we are not "my device" there, or not yet).
+    Refused,
+    /// Nothing to send, or it did not work (kept for a later try).
+    Failed,
+}
+
+/// Sends `peer` its next batch of mesh messages. Only [`Delivery::Took`]
+/// removes them from the outbox; anything else keeps them for a later try.
+async fn deliver_mesh(node: &Node, dir: &Path, peer: EndpointId) -> Delivery {
     let batch = match mesh::next_batch(dir, &peer) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("{e:#} - mesh messages wait");
-            return false;
+            return Delivery::Failed;
         }
     };
     if batch.is_empty() {
-        return false;
+        return Delivery::Failed;
     }
     if let Err(e) = node.send_mesh(peer, &batch).await {
         eprintln!(
             "{peer} did not take the news about your devices (tries again later): {}",
             printable(&format!("{e:#}"))
         );
-        return false;
+        return if core_net::is_refusal(&e) {
+            Delivery::Refused
+        } else {
+            Delivery::Failed
+        };
     }
     match mesh::Outbox::update(dir, |o| {
         let changed = o.remove_sent(&peer, &batch);
         ((), changed)
     }) {
-        Ok(()) => true,
+        Ok(()) => Delivery::Took,
         Err(e) => {
             // Sent again later: harmless, the peer applies a batch twice the same.
             eprintln!("{e:#}");
-            false
+            Delivery::Failed
         }
     }
 }

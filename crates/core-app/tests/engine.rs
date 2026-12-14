@@ -2429,3 +2429,37 @@ async fn an_unreadable_trust_file_shows_devices_as_unasked() -> anyhow::Result<(
     stop(&[&a, &b]);
     Ok(())
 }
+
+/// Final review I-4: "Connect with your other devices" clicked while the new
+/// device still asks "Is <A> your device?": it refuses the introductions
+/// until answered; they are tried again soon, not a minute later.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_introduction_before_the_new_device_answered_arrives_soon() -> anyhow::Result<()> {
+    let mut a = dev("intro-early-a")?;
+    let b = dev("intro-early-b")?;
+    let mut n = dev("intro-early-n")?;
+    write_pairing(&a, &b).await?;
+    assert!(wait_status(&mut a, 30, |s| s.connected_count == 1).await);
+    know_each_other(&n, &b).await?;
+    pair(&a, &n).await?;
+    assert!(connected(&mut a, &mut n).await);
+    a.handle.answer_owner(n.id, true)?;
+    assert_eq!(a.handle.introduce(n.id)?, 1);
+    // N's user answers a few seconds later; meanwhile N refuses A's news.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!paired_with(&n, b.id), "N has not answered yet");
+    n.handle.answer_owner(a.id, true)?;
+    let bid = b.id;
+    assert!(
+        wait_status(&mut n, 25, |s| shows(s, bid)).await,
+        "N joins the whole group well under a minute: {}",
+        outbox(&a)
+    );
+    assert!(
+        eventually(10, || outbox(&a).trim().is_empty()).await,
+        "{}",
+        outbox(&a)
+    );
+    stop(&[&a, &b, &n]);
+    Ok(())
+}
