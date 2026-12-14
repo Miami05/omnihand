@@ -3,7 +3,7 @@
 //! Both run the shared engine in pairing-only mode (no clipboard), so the CLI
 //! and the tray app pair through the same code path (`core_app::pair`).
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail};
@@ -48,6 +48,70 @@ async fn online(status: &mut watch::Receiver<Status>) -> anyhow::Result<()> {
     }
 }
 
+/// Whose device the new one is, as given on the command line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    /// `--mine`
+    Mine,
+    /// `--others`
+    Others,
+    /// No flag: ask.
+    Ask,
+}
+
+/// Reads one `m`/`o` answer; `None` on end of input.
+fn read_answer(name: &str) -> anyhow::Result<Option<bool>> {
+    let stdin = std::io::stdin();
+    loop {
+        let mut out = std::io::stdout().lock();
+        write!(out, "Is {name} your device or someone else's? [m/o] ")?;
+        out.flush()?;
+        drop(out);
+        let mut line = String::new();
+        if stdin.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        match line.trim().to_ascii_lowercase().as_str() {
+            "m" | "mine" => return Ok(Some(true)),
+            "o" | "others" => return Ok(Some(false)),
+            _ => {}
+        }
+    }
+}
+
+/// Saves the answer to "whose device is it?" for a device just paired. Without
+/// a flag and without a terminal the device stays unasked (private) and can be
+/// answered later in the app.
+fn answer(handle: &EngineHandle, peer: &Paired, owner: Owner) -> anyhow::Result<()> {
+    let name = printable(&peer.name);
+    let mine = match owner {
+        Owner::Mine => true,
+        Owner::Others => false,
+        Owner::Ask if std::io::stdin().is_terminal() => match read_answer(&name)? {
+            Some(m) => m,
+            None => return unanswered(&name),
+        },
+        Owner::Ask => return unanswered(&name),
+    };
+    handle.answer_owner(peer.id, mine)?;
+    let what = if mine {
+        "your device"
+    } else {
+        "someone else's device - it gets nothing automatically"
+    };
+    writeln!(std::io::stdout(), "{name} is saved as {what}")?;
+    Ok(())
+}
+
+fn unanswered(name: &str) -> anyhow::Result<()> {
+    writeln!(
+        std::io::stdout(),
+        "{name} stays private (nothing is copied to it automatically) until you say whose device it is - \
+         pair again with  --mine  or  --others , or answer in the app"
+    )?;
+    Ok(())
+}
+
 fn paired(peer: &Paired) -> anyhow::Result<()> {
     writeln!(
         std::io::stdout(),
@@ -66,7 +130,7 @@ async fn finish<T>(handle: EngineHandle, result: anyhow::Result<T>) -> anyhow::R
 }
 
 /// Shows a code and waits for another device to type it.
-pub async fn host() -> anyhow::Result<()> {
+pub async fn host(owner: Owner) -> anyhow::Result<()> {
     let (handle, mut status) = start()?;
     let result = async {
         online(&mut status).await?;
@@ -93,7 +157,8 @@ pub async fn host() -> anyhow::Result<()> {
                     e
                 }
             })?;
-        paired(&peer)
+        paired(&peer)?;
+        answer(&handle, &peer, owner)
     }
     .await;
     finish(handle, result).await
@@ -101,7 +166,7 @@ pub async fn host() -> anyhow::Result<()> {
 
 /// Types a code shown on another device. `code` = its connection code if given,
 /// else the device is searched for on the local network.
-pub async fn join(code: Option<EndpointId>, pin: &str) -> anyhow::Result<()> {
+pub async fn join(code: Option<EndpointId>, pin: &str, owner: Owner) -> anyhow::Result<()> {
     if !is_pin(pin) {
         bail!("the pairing code is 6 digits, e.g.  clipd pair 482913");
     }
@@ -127,7 +192,8 @@ pub async fn join(code: Option<EndpointId>, pin: &str) -> anyhow::Result<()> {
                 e
             }
         })?;
-        paired(&peer)
+        paired(&peer)?;
+        answer(&handle, &peer, owner)
     }
     .await;
     finish(handle, result).await

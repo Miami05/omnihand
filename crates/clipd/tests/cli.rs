@@ -121,3 +121,102 @@ fn usage_lists_sync() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("clipd sync") && err.contains("clipd pair"));
 }
+
+#[test]
+fn pair_flags_conflict_and_typos_show_usage() {
+    for args in [
+        &["pair", "--mine", "--others"][..],
+        &["pair", "--mine", "--mine"][..],
+        &["pair", "--other"][..],
+    ] {
+        let out = clipd_fresh("flagtypo", args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr(&out));
+        assert!(stderr(&out).starts_with("usage: clipd"));
+    }
+    // A flag does not change the other checks.
+    let out = clipd_fresh("flagpin", &["pair", "--others", "12345"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("6 digits"), "{}", stderr(&out));
+}
+
+/// Pairs two real `clipd` processes on this machine (the joiner finds the host
+/// through the UDP announcement) and returns what each printed and saved.
+#[test]
+fn pair_flags_set_the_owner() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let base = std::env::temp_dir().join(format!("omnihand-cli-owner-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (hdir, jdir) = (base.join("host"), base.join("join"));
+    let mut host = Command::new(env!("CARGO_BIN_EXE_clipd"))
+        .args(["pair", "--others"])
+        .env("OMNIHAND_HOME", &hdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to run clipd");
+    let mut lines = BufReader::new(host.stdout.take().unwrap()).lines();
+    let pin = loop {
+        let line = lines
+            .next()
+            .expect("host ended before showing a code")
+            .unwrap();
+        if let Some(p) = line.strip_prefix("on the other device run:  clipd pair ") {
+            break p.trim().to_owned();
+        }
+    };
+    // No flag and no terminal: the joiner stays unasked and says so.
+    let join = Command::new(env!("CARGO_BIN_EXE_clipd"))
+        .args(["pair", &pin])
+        .env("OMNIHAND_HOME", &jdir)
+        .stdin(Stdio::null())
+        .output()
+        .expect("failed to run clipd");
+    let join_out = String::from_utf8_lossy(&join.stdout).into_owned();
+    let rest: Vec<String> = lines.map(|l| l.unwrap_or_default()).collect();
+    let host_status = host.wait().unwrap();
+    let trust = |d: &std::path::Path| std::fs::read_to_string(d.join("trust")).unwrap_or_default();
+    let (host_trust, join_trust) = (trust(&hdir), trust(&jdir));
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(join.status.success(), "{join_out} {}", stderr(&join));
+    assert!(host_status.success(), "{rest:?}");
+    assert!(
+        host_trust.contains("owner=others auto=0 passwords=0"),
+        "{host_trust}"
+    );
+    assert!(join_out.contains("stays private"), "{join_out}");
+    assert!(
+        join_trust.contains("owner=unasked auto=0 passwords=0"),
+        "{join_trust}"
+    );
+}
+
+/// Ruling (a): `clipd forget` marks each device it removed as forgotten, so an
+/// older introduction from another device cannot bring it back.
+#[test]
+fn forget_marks_the_removed_devices_forgotten() {
+    let home = std::env::temp_dir().join(format!("omnihand-cli-forgetmark-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let phone = iroh::SecretKey::from_bytes(&[7; 32]).public();
+    let laptop = iroh::SecretKey::from_bytes(&[8; 32]).public();
+    std::fs::write(
+        home.join("paired-devices.txt"),
+        format!("{phone} Phone\n{laptop} Laptop\n"),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_clipd"))
+        .args(["forget", "phone"])
+        .env("OMNIHAND_HOME", &home)
+        .output()
+        .expect("failed to run clipd");
+    assert!(out.status.success(), "{}", stderr(&out));
+    let trust = std::fs::read_to_string(home.join("trust")).unwrap_or_default();
+    assert!(trust.contains(&format!("{phone} forgotten")), "{trust}");
+    assert!(!trust.contains(&laptop.to_string()), "{trust}");
+    let paired = std::fs::read_to_string(home.join("paired-devices.txt")).unwrap();
+    assert!(!paired.contains(&phone.to_string()) && paired.contains("Laptop"));
+    let _ = std::fs::remove_dir_all(&home);
+}

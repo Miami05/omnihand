@@ -32,19 +32,19 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use core_app::config;
-use core_app::engine::{self, EngineHandle, Options, SHORT_PAUSE, Status};
+use core_app::config::{self, Owner};
+use core_app::engine::{self, DeviceState, EngineHandle, Options, SHORT_PAUSE, Status};
 use core_app::pair::JoinTarget;
 use lifecycle::{Lifecycle, Started};
 use serde::Serialize;
 use status::{
     CONFIRM_TEXT, CONFIRM_TITLE, HELD_PAUSED_TEXT, NOTICE_GAP, RateLimit, SEND_HELD_LABEL,
-    SKIPPED_TEXT, SUSPECT_NOTICE_GAP, StatusDto, exclude_label, exclude_offer, held_back_holds,
-    held_back_text, held_text, menu_text, notices, passwords_line, pause_label,
-    shortcut_taken_text, state_label,
+    SKIPPED_TEXT, SUSPECT_NOTICE_GAP, StatusDto, did_not_work, exclude_label, exclude_offer,
+    held_back_holds, held_back_text, held_text, menu_text, not_saved, notices, passwords_line,
+    pause_label, shortcut_taken_text, state_label, tooltip,
 };
 use tauri::image::Image;
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
@@ -71,8 +71,9 @@ struct AppState {
     life: Lifecycle<EngineHandle>,
     /// Why the engine is not running (e.g. "already running").
     start_error: Mutex<Option<String>>,
-    /// The last change of "Also sync passwords" could not be saved (why).
-    save_error: Mutex<Option<String>>,
+    /// The last thing the user asked for that did not work, worded for the
+    /// notices ("Not saved: ..." for a setting, see [`status::not_saved`]).
+    error_notice: Mutex<Option<String>>,
     /// The last "Password not sent" text, shown in the menu and window too
     /// (the OS notification can be missed, or not shown at all).
     held_back: Mutex<Option<String>>,
@@ -98,6 +99,8 @@ struct AppState {
     pause_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     /// The "turn passwords on?" question is on screen (never two at once).
     asking: Mutex<bool>,
+    /// Devices with a "will receive your passwords. Continue?" question open.
+    trust_asking: Mutex<Vec<iroh::EndpointId>>,
     /// Why the shortcut for "Pause 60 s" is not working (shown in the window).
     shortcut_note: Mutex<Option<String>>,
 }
@@ -112,7 +115,7 @@ impl AppState {
             dir,
             life: Lifecycle::new(),
             start_error: Mutex::new(None),
-            save_error: Mutex::new(None),
+            error_notice: Mutex::new(None),
             held_back: Mutex::new(None),
             paused: Mutex::new(false),
             pause_until: Mutex::new(None),
@@ -122,6 +125,7 @@ impl AppState {
             suspect_notices: Mutex::new(RateLimit::new(SUSPECT_NOTICE_GAP)),
             pause_item: Mutex::new(None),
             asking: Mutex::new(false),
+            trust_asking: Mutex::new(Vec::new()),
             shortcut_note: Mutex::new(None),
         }
     }
@@ -243,7 +247,7 @@ impl AppState {
     fn notices(&self, s: &Status) -> Vec<String> {
         notices(
             s,
-            lock(&self.save_error).as_deref(),
+            lock(&self.error_notice).as_deref(),
             lock(&self.held_back).as_deref(),
         )
     }
@@ -254,7 +258,7 @@ impl AppState {
         if let Some(e) = &e {
             eprintln!("{e}");
         }
-        *lock(&self.save_error) = e;
+        *lock(&self.error_notice) = e.as_deref().map(not_saved);
     }
 }
 
@@ -294,6 +298,7 @@ async fn forward_status(app: AppHandle, mut rx: tokio::sync::watch::Receiver<Sta
     // Counted per engine run (a restarted engine counts from 0 again).
     let mut held_back = rx.borrow().passwords_held_back;
     let mut suspects = rx.borrow().suspects_held;
+    let mut last_notice = rx.borrow().notice.clone();
     loop {
         let s = rx.borrow_and_update().clone();
         let new_held_back = s.passwords_held_back != held_back;
@@ -302,7 +307,7 @@ async fn forward_status(app: AppHandle, mut rx: tokio::sync::watch::Receiver<Sta
             let mut text = lock(&state.held_back);
             if new_held_back {
                 held_back = s.passwords_held_back;
-                *text = Some(held_back_text(s.held_back_by.as_deref()));
+                *text = Some(held_back_text(&s));
             } else if text.is_some() && !held_back_holds(&s) {
                 *text = None;
             }
@@ -310,8 +315,16 @@ async fn forward_status(app: AppHandle, mut rx: tokio::sync::watch::Receiver<Sta
         let new_suspect = s.suspects_held != suspects;
         suspects = s.suspects_held;
         refresh(&app);
+        // A mesh notice ("Tablet added (introduced by Laptop)") also as a
+        // notification, once per new text; the window keeps showing it.
+        if s.notice != last_notice {
+            last_notice = s.notice.clone();
+            if let Some(text) = &s.notice {
+                show_notification(&app, text);
+            }
+        }
         if new_held_back {
-            notify_held_back(&app, s.held_back_by.as_deref());
+            notify_held_back(&app, &s);
         }
         // Only when a copy is held now: a count that moved down (a restarted
         // engine) or a copy already sent is no news.
@@ -355,9 +368,9 @@ fn tick_pause(app: &AppHandle) {
     }
 }
 
-/// "Password not sent: <device> does not accept passwords", rate-limited.
-fn notify_held_back(app: &AppHandle, device: Option<&str>) {
-    notify(app, |st| &st.notices, held_back_text(device));
+/// "Password not sent: <device> ...", rate-limited.
+fn notify_held_back(app: &AppHandle, s: &Status) {
+    notify(app, |st| &st.notices, held_back_text(s));
 }
 
 /// A notification, rate-limited per kind (`limit` picks the kind's limit):
@@ -367,6 +380,11 @@ fn notify(app: &AppHandle, limit: fn(&AppState) -> &Mutex<RateLimit>, body: impl
     if !allowed {
         return;
     }
+    show_notification(app, body);
+}
+
+/// A notification, not rate-limited (for news that is rare by itself).
+fn show_notification(app: &AppHandle, body: impl Into<String>) {
     let r = app
         .notification()
         .builder()
@@ -446,11 +464,11 @@ fn draw(app: &AppHandle) {
     let (s, dto) = state.view();
     let s = &s;
     if let Some(tray) = app.tray_by_id(TRAY) {
-        let icon = if s.connected.is_some() { GREEN } else { GREY };
+        let icon = if s.connected_count > 0 { GREEN } else { GREY };
         if let Ok(img) = Image::from_bytes(icon) {
             let _ = tray.set_icon(Some(img));
         }
-        let _ = tray.set_tooltip(Some(format!("omnihand - {}", dto.headline)));
+        let _ = tray.set_tooltip(Some(tooltip(s, state.start_error().as_deref())));
         match build_menu(app, s, &dto.headline, &dto.notices) {
             Ok(menu) => {
                 let _ = tray.set_menu(Some(menu));
@@ -510,6 +528,34 @@ fn build_menu(
             format!("device:{}", d.id),
             menu_text(&line),
             false,
+            None::<&str>,
+        )?)?;
+    }
+    let connected: Vec<_> = s.devices.iter().filter(|d| d.connected).collect();
+    if !connected.is_empty() {
+        let sub = Submenu::with_id(app, "send-to", "Send clipboard to", true)?;
+        for d in connected {
+            sub.append(&MenuItem::with_id(
+                app,
+                format!("sendto:{}", d.id),
+                menu_text(&d.name),
+                true,
+                None::<&str>,
+            )?)?;
+        }
+        menu.append(&sub)?;
+    }
+    // Questions wait in the window; the menu says so and opens it.
+    for d in s
+        .devices
+        .iter()
+        .filter(|d| d.state != DeviceState::NearbyUnpaired && d.owner == Owner::Unasked)
+    {
+        menu.append(&MenuItem::with_id(
+            app,
+            format!("ask:{}", d.id),
+            menu_text(&format!("Is {} your device or someone else's?", d.name)),
+            true,
             None::<&str>,
         )?)?;
     }
@@ -621,7 +667,7 @@ fn on_menu(app: &AppHandle, id: &str) {
                 && let Err(e) = h.exclude_app(&id["exclude:".len()..])
             {
                 eprintln!("{e:#}");
-                *lock(&state.save_error) = Some(format!("{e:#}"));
+                *lock(&state.error_notice) = Some(not_saved(&format!("{e:#}")));
             }
             refresh(app);
         }
@@ -646,6 +692,14 @@ fn on_menu(app: &AppHandle, id: &str) {
             }
             refresh(app);
         }
+        id if id.starts_with("sendto:") => {
+            if let Err(e) = send_to_device(app, &id["sendto:".len()..]) {
+                eprintln!("{e}");
+                *lock(&state.error_notice) = Some(did_not_work(&e));
+                refresh(app);
+            }
+        }
+        id if id.starts_with("ask:") => show_window(app),
         "pair" => show_window(app),
         "quit" => quit(app),
         _ => {}
@@ -791,14 +845,166 @@ fn cancel_pairing(state: tauri::State<'_, AppState>) {
     }
 }
 
-#[tauri::command]
-fn forget(state: tauri::State<'_, AppState>, id: String) -> Result<(), String> {
-    let id = id.parse().map_err(|_| "unknown device".to_owned())?;
-    state
+fn parse_id(id: &str) -> Result<iroh::EndpointId, String> {
+    id.parse().map_err(|_| "unknown device".to_owned())
+}
+
+/// "Send clipboard to <device>" (menu and window): one copy, on purpose.
+fn send_to_device(app: &AppHandle, id: &str) -> Result<(), String> {
+    let id = parse_id(id)?;
+    app.state::<AppState>()
         .handle()?
-        .forget(id)
-        .map(|_| ())
+        .send_to(id)
         .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+fn send_to(app: AppHandle, id: String) -> Result<(), String> {
+    send_to_device(&app, &id)
+}
+
+/// Saves the switch the user toggled (`auto` and/or `passwords`: `Some`). The
+/// engine merges it into the device's SAVED switches (the owner or the other
+/// switch may have changed since the window was drawn) and says when turning
+/// passwords on needs the user's confirmation first: then the question is
+/// asked, and only "Continue" saves (`confirmed`). Blocking: run it on a
+/// blocking thread.
+fn apply_trust(
+    app: &AppHandle,
+    key: iroh::EndpointId,
+    auto: Option<bool>,
+    passwords: Option<bool>,
+    confirmed: bool,
+) {
+    let state = app.state::<AppState>();
+    if let Ok(h) = state.handle() {
+        match h.update_trust(key, auto, passwords, confirmed) {
+            Ok(engine::TrustUpdate::Saved(_)) => {}
+            Ok(engine::TrustUpdate::NeedsConfirm) => ask_trust(app, &h, key, auto, passwords),
+            Err(e) => {
+                eprintln!("{e:#}");
+                *lock(&state.error_notice) = Some(not_saved(&format!("{e:#}")));
+            }
+        }
+    }
+    refresh(app);
+}
+
+/// "<name> will receive your passwords. Continue?" (one question per device at
+/// a time). "Continue" saves the change with the confirmation; until then the
+/// window keeps showing the switch off.
+fn ask_trust(
+    app: &AppHandle,
+    h: &EngineHandle,
+    key: iroh::EndpointId,
+    auto: Option<bool>,
+    passwords: Option<bool>,
+) {
+    {
+        let state = app.state::<AppState>();
+        let mut asking = lock(&state.trust_asking);
+        if asking.contains(&key) {
+            return; // the question is open already
+        }
+        asking.push(key);
+    }
+    let name = h
+        .status()
+        .devices
+        .into_iter()
+        .find(|d| d.id == key)
+        .map_or_else(|| "This device".to_owned(), |d| d.name);
+    app.dialog()
+        .message(format!("{name} will receive your passwords. Continue?"))
+        .title("Also receive passwords?")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Continue".to_owned(),
+            "Cancel".to_owned(),
+        ))
+        .show({
+            let app = app.clone();
+            move |yes| {
+                lock(&app.state::<AppState>().trust_asking).retain(|k| *k != key);
+                if yes {
+                    tauri::async_runtime::spawn_blocking(move || {
+                        apply_trust(&app, key, auto, passwords, true);
+                    });
+                } else {
+                    refresh(&app);
+                }
+            }
+        });
+}
+
+/// The window's two switches for a device: `Some` for the one the user
+/// toggled. Turning passwords on for a device that is not "my device" asks
+/// first (decided by the engine on the saved switches, see [`apply_trust`]);
+/// off never asks. The file work runs on a blocking thread.
+#[tauri::command]
+async fn set_trust(
+    app: AppHandle,
+    id: String,
+    auto: Option<bool>,
+    passwords: Option<bool>,
+) -> Result<(), String> {
+    let key = parse_id(&id)?;
+    app.state::<AppState>().handle()?;
+    if auto.is_none() && passwords.is_none() {
+        return Ok(());
+    }
+    let a = app.clone();
+    tauri::async_runtime::spawn_blocking(move || apply_trust(&a, key, auto, passwords, false))
+        .await
+        .map_err(|e| format!("{e}"))
+}
+
+/// The answer to "Is <name> your device or someone else's?" (file work on a
+/// blocking thread).
+#[tauri::command]
+async fn answer_owner(app: AppHandle, id: String, mine: bool) -> Result<(), String> {
+    let key = parse_id(&id)?;
+    let h = app.state::<AppState>().handle()?;
+    let r = tauri::async_runtime::spawn_blocking(move || h.answer_owner(key, mine))
+        .await
+        .map_err(|e| format!("{e}"))?
+        .map_err(|e| format!("{e:#}"));
+    refresh(&app);
+    r
+}
+
+/// "Also connect <name> with your other devices": may talk to other devices,
+/// so never on the UI thread.
+#[tauri::command]
+async fn introduce(app: AppHandle, id: String) -> Result<usize, String> {
+    let key = parse_id(&id)?;
+    let h = app.state::<AppState>().handle()?;
+    let r = tauri::async_runtime::spawn_blocking(move || h.introduce(key))
+        .await
+        .map_err(|e| format!("{e}"))?
+        .map_err(|e| format!("{e:#}"));
+    refresh(&app);
+    r
+}
+
+/// Forget a device; `everywhere` also tells the other "my device"s (waits for
+/// deliveries in flight, up to ~35 s: on a blocking thread, never the UI).
+#[tauri::command]
+async fn forget(app: AppHandle, id: String, everywhere: bool) -> Result<(), String> {
+    let key = parse_id(&id)?;
+    let h = app.state::<AppState>().handle()?;
+    let r = tauri::async_runtime::spawn_blocking(move || {
+        if everywhere {
+            h.forget_everywhere(key).map(|_| ())
+        } else {
+            h.forget(key).map(|_| ())
+        }
+    })
+    .await
+    .map_err(|e| format!("{e}"))?
+    .map_err(|e| format!("{e:#}"));
+    refresh(&app);
+    r
 }
 
 fn main() {
@@ -832,6 +1038,10 @@ fn main() {
             enter_code,
             cancel_pairing,
             forget,
+            send_to,
+            set_trust,
+            answer_owner,
+            introduce,
             set_passwords,
             send_held,
             ignore_list,

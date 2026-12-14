@@ -14,7 +14,7 @@ use core_net::{LineReceiver, Node};
 use iroh::EndpointId;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-const USAGE: &str = "usage: clipd pair | clipd pair [<connection-code>] <6-digit-code> | clipd sync [--with-passwords] | clipd devices | clipd forget <name-or-code> | clipd check-clipboard | clipd listen | clipd send <connection-code> | clipd --version";
+const USAGE: &str = "usage: clipd pair [--mine|--others] | clipd pair [--mine|--others] [<connection-code>] <6-digit-code> | clipd sync [--with-passwords] | clipd devices | clipd forget <name-or-code> | clipd check-clipboard | clipd listen | clipd send <connection-code> | clipd --version";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -35,15 +35,27 @@ async fn main() -> ExitCode {
             }
         },
         ["check-clipboard"] => check_clipboard().await,
-        ["pair"] => pair::host().await,
-        ["pair", pin] => pair::join(None, pin).await,
-        ["pair", code, pin] => match code.parse::<EndpointId>() {
-            Ok(id) => pair::join(Some(id), pin).await,
-            Err(_) => {
-                eprintln!("invalid connection code");
-                return ExitCode::from(1);
+        ["pair", rest @ ..] => {
+            let Some((owner, rest)) = pair_args(rest) else {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            };
+            match rest.as_slice() {
+                [] => pair::host(owner).await,
+                [pin] => pair::join(None, pin, owner).await,
+                [code, pin] => match code.parse::<EndpointId>() {
+                    Ok(id) => pair::join(Some(id), pin, owner).await,
+                    Err(_) => {
+                        eprintln!("invalid connection code");
+                        return ExitCode::from(1);
+                    }
+                },
+                _ => {
+                    eprintln!("{USAGE}");
+                    return ExitCode::from(2);
+                }
             }
-        },
+        }
         ["sync"] => sync(false).await,
         ["sync", "--with-passwords"] => sync(true).await,
         ["devices"] => devices().await,
@@ -60,6 +72,29 @@ async fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// Splits `--mine` / `--others` from the other `clipd pair` arguments; `None`
+/// if both are given, a flag is repeated or an unknown flag is used.
+fn pair_args<'a>(args: &[&'a str]) -> Option<(pair::Owner, Vec<&'a str>)> {
+    let mut owner = pair::Owner::Ask;
+    let mut rest = Vec::new();
+    for a in args {
+        let flag = match *a {
+            "--mine" => pair::Owner::Mine,
+            "--others" => pair::Owner::Others,
+            other if other.starts_with("--") => return None,
+            other => {
+                rest.push(other);
+                continue;
+            }
+        };
+        if owner != pair::Owner::Ask {
+            return None;
+        }
+        owner = flag;
+    }
+    Some((owner, rest))
 }
 
 /// Prints a connection code, then prints every line any sender sends.
@@ -170,7 +205,13 @@ async fn devices() -> anyhow::Result<()> {
     if list.devices.is_empty() {
         writeln!(out, "no paired devices - run  clipd pair")?;
     }
-    for d in engine::device_states(&list, None, None, &seen) {
+    for d in engine::device_states(
+        &list,
+        // Display only: an unreadable trust file shows the defaults.
+        &config::Trust::load(&dir).unwrap_or_default(),
+        &engine::Live::new(),
+        &seen,
+    ) {
         let state = match d.state {
             engine::DeviceState::Connected => "connected",
             engine::DeviceState::Nearby => "nearby",
@@ -185,10 +226,9 @@ async fn devices() -> anyhow::Result<()> {
 /// Removes a paired device (e.g. a lost phone): it can no longer connect.
 fn forget(who: &str) -> anyhow::Result<()> {
     let dir = config::dir()?;
-    let n = config::Paired::update(&dir, |list| {
-        let n = list.remove(who);
-        (n, n > 0)
-    })?;
+    // Marked forgotten too: an introduction from another device cannot
+    // bring it back (a new pairing can).
+    let n = core_app::mesh::forget_by_name(&dir, who)?;
     if n == 0 {
         anyhow::bail!("no paired device called {who} - see  clipd devices");
     }

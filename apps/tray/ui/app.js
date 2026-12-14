@@ -33,8 +33,18 @@ let lastPairing = "idle";
 // "status" command can arrive out of order, and an older view must never
 // paint over a newer one (e.g. hide a "Not saved" notice).
 let lastSeq = 0;
-// Forget asks for a second click within 4 s: { id, until } of the armed one.
-let forgetArmed = null;
+// Forget asks "Also remove <name> from your other devices?" inline: the id
+// being asked about (survives the redraws a status change causes).
+let forgetAsk = null;
+// After "My device": { id, name, others } while "Also connect ... with your
+// other devices" is open.
+let introAsk = null;
+// Devices with a command under way (forget everywhere / introduce can take up
+// to ~35 s, switches wait for the engine): their buttons stay disabled, so a
+// second click cannot start a second or contradicting command.
+const busy = new Set();
+// The newest status shown (the questions read the device names from it).
+let lastStatus = null;
 
 // A timed "Pause 60 s" counts down here too.
 function showPauseLeft(left) {
@@ -113,9 +123,10 @@ function render(s) {
   note.hidden = !s.shortcut_note;
   note.textContent = s.shortcut_note || "";
 
+  lastStatus = s;
+  renderQuestions(s);
+
   const list = $("devices");
-  // Redrawn on every status change: an armed Forget stays armed across it.
-  const armedNow = forgetArmed && forgetArmed.until > Date.now() ? forgetArmed.id : null;
   list.replaceChildren();
   if (s.devices.length === 0) {
     const li = document.createElement("li");
@@ -124,43 +135,7 @@ function render(s) {
     list.append(li);
   }
   for (const d of s.devices) {
-    const li = document.createElement("li");
-    const name = document.createElement("span");
-    name.className = "name";
-    name.textContent = d.name;
-    name.title = d.id;
-    const state = document.createElement("span");
-    state.className = "state";
-    state.textContent = d.state;
-    li.append(name, state);
-    if (d.paired) {
-      // In-page confirmation: the webview's confirm() is not available
-      // everywhere (macOS WKWebView in wry).
-      const b = document.createElement("button");
-      b.textContent = armedNow === d.id ? "Click again to forget" : "Forget";
-      b.addEventListener("click", async () => {
-        const armed = forgetArmed && forgetArmed.id === d.id && forgetArmed.until > Date.now();
-        if (!armed) {
-          forgetArmed = { id: d.id, until: Date.now() + 4000 };
-          b.textContent = "Click again to forget";
-          setTimeout(() => {
-            if (forgetArmed && forgetArmed.id === d.id && forgetArmed.until <= Date.now()) {
-              forgetArmed = null;
-              b.textContent = "Forget";
-            }
-          }, 4000);
-          return;
-        }
-        forgetArmed = null;
-        try {
-          await invoke("forget", { id: d.id });
-        } catch (e) {
-          say(String(e), true);
-        }
-      });
-      li.append(b);
-    }
-    list.append(li);
+    list.append(deviceItem(d));
   }
 
   // A shown code stops working as soon as the engine leaves "waiting" for any
@@ -178,6 +153,180 @@ function render(s) {
     }
     lastPairing = s.pairing;
   }
+}
+
+function button(text, onClick, className) {
+  const b = document.createElement("button");
+  b.textContent = text;
+  if (className) b.className = className;
+  b.addEventListener("click", async () => {
+    try {
+      await onClick();
+    } catch (e) {
+      say(String(e), true);
+    }
+  });
+  return b;
+}
+
+function switchRow(label, checked, disabled, key, onChange) {
+  const row = document.createElement("label");
+  row.className = "switch small";
+  const box = document.createElement("input");
+  box.type = "checkbox";
+  box.checked = !!checked;
+  box.disabled = !!disabled || busy.has(key);
+  box.addEventListener("change", async () => {
+    // Shown as the engine has it until its status event says otherwise.
+    box.checked = !box.checked;
+    if (busy.has(key)) return;
+    busy.add(key);
+    box.disabled = true;
+    try {
+      await onChange(!box.checked);
+    } catch (e) {
+      say(String(e), true);
+    } finally {
+      busy.delete(key);
+      if (lastStatus) render(lastStatus);
+    }
+  });
+  const text = document.createElement("span");
+  text.textContent = label;
+  row.append(box, text);
+  return row;
+}
+
+function deviceItem(d) {
+  const li = document.createElement("li");
+  li.className = "device";
+  const name = document.createElement("span");
+  name.className = "name";
+  name.textContent = d.name;
+  name.title = d.id;
+  const state = document.createElement("span");
+  state.className = "state";
+  state.textContent = d.state;
+  li.append(name, state);
+  if (!d.paired) return li;
+  if (d.connected) {
+    li.append(button("Send copy", () => invoke("send_to", { id: d.id })));
+  }
+  if (forgetAsk === d.id) {
+    const q = document.createElement("div");
+    q.className = "ask";
+    const text = document.createElement("span");
+    text.textContent = `Also remove ${d.name} from your other devices?`;
+    const yes = button("Yes", () => doForget(d.id, true), "primary");
+    const no = button("No", () => doForget(d.id, false));
+    const cancel = button("Cancel", async () => {
+      forgetAsk = null;
+      render(lastStatus);
+    }, "link");
+    for (const b of [yes, no, cancel]) b.disabled = busy.has(d.id);
+    q.append(text, yes, no, cancel);
+    li.append(q);
+    setTimeout(() => yes.focus(), 0);
+    return li;
+  }
+  li.append(button("Forget", async () => {
+    // Nobody else to tell: no question, a plain forget.
+    const others = lastStatus.devices.some((x) => x.owner === "mine" && x.id !== d.id && x.paired);
+    if (!others) return doForget(d.id, false);
+    forgetAsk = d.id;
+    render(lastStatus);
+  }));
+  const switches = document.createElement("div");
+  switches.className = "switches";
+  const unasked = d.owner === "unasked";
+  switches.append(
+    switchRow("Receives my copies automatically", d.auto, unasked, `sw:${d.id}`, (on) =>
+      // Only the toggled switch: the app merges it into what is saved now.
+      invoke("set_trust", { id: d.id, auto: on, passwords: null })),
+    switchRow("Also receives my passwords", d.passwords_allowed, unasked, `sw:${d.id}`, (on) =>
+      invoke("set_trust", { id: d.id, auto: null, passwords: on })),
+  );
+  li.append(switches);
+  return li;
+}
+
+async function doForget(id, everywhere) {
+  if (busy.has(id)) return;
+  busy.add(id);
+  if (lastStatus) render(lastStatus); // the question stays, buttons off
+  say(everywhere ? "Removing the device everywhere..." : "");
+  try {
+    await invoke("forget", { id, everywhere });
+    say("");
+  } catch (e) {
+    say(String(e), true);
+  } finally {
+    busy.delete(id);
+    forgetAsk = null;
+    if (lastStatus) render(lastStatus);
+  }
+}
+
+function question(text, buttons, off) {
+  for (const b of buttons) b.disabled = !!off;
+  const box = document.createElement("div");
+  box.className = "ask";
+  const p = document.createElement("p");
+  p.textContent = text;
+  box.append(p, ...buttons);
+  return box;
+}
+
+function renderQuestions(s) {
+  const area = $("questions");
+  area.replaceChildren();
+  for (const id of s.ask_owner || []) {
+    const d = s.devices.find((x) => x.id === id);
+    if (!d) continue;
+    const answer = (mine) => async () => {
+      const others = s.devices.filter((x) => x.owner === "mine" && x.id !== id && x.paired);
+      await invoke("answer_owner", { id, mine });
+      if (mine && others.length) {
+        introAsk = { id, name: d.name, others: others.map((x) => x.name) };
+        if (lastStatus) render(lastStatus);
+      }
+    };
+    area.append(question(`Is ${d.name} your device or someone else's?`, [
+      button("My device", answer(true), "primary"),
+      button("Someone else's", answer(false)),
+    ]));
+  }
+  if (introAsk) {
+    const ask = introAsk;
+    const done = () => {
+      introAsk = null;
+      if (lastStatus) render(lastStatus);
+    };
+    area.append(question(
+      `Also connect ${ask.name} with your other devices: ${ask.others.join(", ")}?`,
+      [
+        button("Connect", async () => {
+          if (busy.has(ask.id)) return;
+          busy.add(ask.id);
+          if (lastStatus) render(lastStatus); // buttons off
+          say("Connecting the devices...");
+          try {
+            await invoke("introduce", { id: ask.id });
+            say("");
+          } catch (e) {
+            say(String(e), true);
+          } finally {
+            busy.delete(ask.id);
+            introAsk = null;
+            if (lastStatus) render(lastStatus);
+          }
+        }, "primary"),
+        button("Not now", async () => done()),
+      ],
+      busy.has(ask.id),
+    ));
+  }
+  area.hidden = !area.children || area.children.length === 0;
 }
 
 // ---- passwords ----

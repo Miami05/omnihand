@@ -88,7 +88,7 @@ impl ClipLink {
     }
 }
 
-fn closed_as_refused(conn: &Connection) -> bool {
+pub(crate) fn closed_as_refused(conn: &Connection) -> bool {
     matches!(
         conn.close_reason(),
         Some(iroh::endpoint::ConnectionError::ApplicationClosed(c))

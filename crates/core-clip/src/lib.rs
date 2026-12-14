@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
+pub mod hub;
 pub mod sync;
 
 /// Name of this crate.
