@@ -660,6 +660,21 @@ impl EngineHandle {
         Ok(())
     }
 
+    /// The answer to "is this your device or someone else's?": `mine` turns
+    /// the device's automatic copies on (and, as for any own device, passwords
+    /// when "Also sync passwords" is on), otherwise it stays private: both
+    /// switches off.
+    pub fn answer_owner(&self, id: EndpointId, mine: bool) -> anyhow::Result<()> {
+        self.set_trust(
+            id,
+            if mine {
+                config::DeviceTrust::mine()
+            } else {
+                config::DeviceTrust::others()
+            },
+        )
+    }
+
     /// "Send clipboard to": sends the current clipboard text to this device
     /// once, whatever its switches say. Fails if it is not connected. (A
     /// password is only sent after the caller's own confirmation: that

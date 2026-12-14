@@ -189,6 +189,14 @@ async fn pair(host: &Dev, joiner: &Dev) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Pairs, then both users answer "my device".
+async fn pair_mine(host: &Dev, joiner: &Dev) -> anyhow::Result<()> {
+    pair(host, joiner).await?;
+    host.handle.answer_owner(joiner.id, true)?;
+    joiner.handle.answer_owner(host.id, true)?;
+    Ok(())
+}
+
 /// `s` shows `id` as connected (syncing right now).
 fn shows(s: &Status, id: EndpointId) -> bool {
     s.devices.iter().any(|d| d.id == id && d.connected)
@@ -238,7 +246,7 @@ fn stop(devs: &[&Dev]) {
 async fn pair_through_the_engine_then_sync_both_ways() -> anyhow::Result<()> {
     let mut a = dev("pair-a")?;
     let mut b = dev("pair-b")?;
-    pair(&a, &b).await?;
+    pair_mine(&a, &b).await?;
     // Both stored the other (each only after the other confirmed).
     assert!(config::Paired::load(&a.dir)?.contains(&b.id));
     assert!(config::Paired::load(&b.dir)?.contains(&a.id));
@@ -256,7 +264,7 @@ async fn pair_through_the_engine_then_sync_both_ways() -> anyhow::Result<()> {
 async fn pause_passwords_and_forget_through_the_handle() -> anyhow::Result<()> {
     let mut a = dev("ctl-a")?;
     let mut b = dev("ctl-b")?;
-    pair(&a, &b).await?;
+    pair_mine(&a, &b).await?;
     assert!(connected(&mut a, &mut b).await);
 
     // Pause on A: nothing goes out, nothing comes in.
@@ -317,7 +325,7 @@ async fn pause_passwords_and_forget_through_the_handle() -> anyhow::Result<()> {
 async fn shutdown_mid_session_wipes_a_received_password() -> anyhow::Result<()> {
     let mut a = dev("wipe-a")?;
     let mut b = dev("wipe-b")?;
-    pair(&a, &b).await?;
+    pair_mine(&a, &b).await?;
     assert!(connected(&mut a, &mut b).await);
     a.handle.set_passwords(true)?;
     b.handle.set_passwords(true)?;
@@ -385,10 +393,10 @@ async fn pairing_works_while_a_session_runs() -> anyhow::Result<()> {
     let mut a = dev("live-a")?;
     let mut b = dev("live-b")?;
     let c = dev("live-c")?;
-    pair(&a, &b).await?;
+    pair_mine(&a, &b).await?;
     assert!(connected(&mut a, &mut b).await);
     // C pairs with A while A syncs with B.
-    pair(&a, &c).await?;
+    pair_mine(&a, &c).await?;
     assert!(config::Paired::load(&a.dir)?.contains(&c.id));
     assert!(config::Paired::load(&c.dir)?.contains(&a.id));
     // The A-B session was not disturbed.
@@ -510,9 +518,9 @@ async fn a_third_device_connects_too() -> anyhow::Result<()> {
     let mut c = start(0, "busy-c")?;
     let mut b = start(1, "busy-b")?;
     let mut a = start(2, "busy-a")?;
-    pair(&a, &b).await?;
+    pair_mine(&a, &b).await?;
     assert!(connected(&mut a, &mut b).await);
-    pair(&a, &c).await?;
+    pair_mine(&a, &c).await?;
     assert!(
         connected(&mut a, &mut c).await,
         "C connects while A syncs with B"
@@ -546,7 +554,7 @@ async fn peer_password_setting_shows_live_on_both_sides() -> anyhow::Result<()> 
     let mut b = dev("peerpw-b")?;
     // Nobody connected: unknown.
     assert_eq!(a.handle.status().peer_passwords, None);
-    pair(&a, &b).await?;
+    pair_mine(&a, &b).await?;
     assert!(connected(&mut a, &mut b).await);
     let (aid, bid) = (a.id, b.id);
 
@@ -708,7 +716,7 @@ fn break_settings(dir: &std::path::Path) {
 async fn passwords_off_when_save_fails() -> anyhow::Result<()> {
     let mut a = dev("pwfail-a")?;
     let mut b = dev("pwfail-b")?;
-    pair(&a, &b).await?;
+    pair_mine(&a, &b).await?;
     assert!(connected(&mut a, &mut b).await);
     a.handle.set_passwords(true)?;
     b.handle.set_passwords(true)?;
@@ -809,7 +817,7 @@ async fn a_device_forgotten_by_its_peer_is_told_to_pair_again() -> anyhow::Resul
     dirs.sort_by(|x, y| x.0.as_bytes().cmp(y.0.as_bytes()));
     let mut b = start_dev(dirs[0].1.clone(), options("refuse-b"), TestClip::default())?;
     let mut a = start_dev(dirs[1].1.clone(), options("refuse-a"), TestClip::default())?;
-    pair(&a, &b).await?;
+    pair_mine(&a, &b).await?;
     assert!(connected(&mut a, &mut b).await);
     assert_eq!(b.handle.status().refused_by, None);
     assert!(a.handle.forget(b.id)?);
@@ -820,7 +828,7 @@ async fn a_device_forgotten_by_its_peer_is_told_to_pair_again() -> anyhow::Resul
         "B must learn that A forgot it"
     );
     // Pairing again clears it, and sync comes back.
-    pair(&a, &b).await?;
+    pair_mine(&a, &b).await?;
     assert!(
         wait_status(&mut b, 10, |s| s.refused_by.is_none()).await,
         "a new pairing ends the refusal"
@@ -837,7 +845,7 @@ async fn a_device_forgotten_by_its_peer_is_told_to_pair_again() -> anyhow::Resul
 async fn a_session_ends_when_its_peer_gets_a_pending_line() -> anyhow::Result<()> {
     let mut a = dev("pend-a")?;
     let mut b = dev("pend-b")?;
-    pair(&a, &b).await?;
+    pair_mine(&a, &b).await?;
     assert!(connected(&mut a, &mut b).await);
     let bid = b.id;
     config::Paired::update(&a.dir, |l| {
@@ -869,7 +877,7 @@ async fn pair_connected_dialler_first(tag: &str, window: u64) -> anyhow::Result<
     };
     let mut a = mk(format!("{tag}-a"))?;
     let mut b = mk(format!("{tag}-b"))?;
-    pair(&a, &b).await?;
+    pair_mine(&a, &b).await?;
     assert!(connected(&mut a, &mut b).await);
     Ok(if a.id.as_bytes() < b.id.as_bytes() {
         (a, b)
@@ -1173,7 +1181,7 @@ async fn held_suspect_and_last_app_show_in_status() -> anyhow::Result<()> {
     const SECRET: &str = "k7#Qp!2xLm9vR";
     let mut a = dev("held-a")?;
     let mut b = dev("held-b")?;
-    pair(&a, &b).await?;
+    pair_mine(&a, &b).await?;
     assert!(connected(&mut a, &mut b).await);
     *a.clip.app.lock().unwrap() = Some("msedge.exe".to_owned());
     a.clip.mem.set_suspect(true);
@@ -1258,7 +1266,7 @@ async fn a_restarted_device_is_taken_back_at_once() -> anyhow::Result<()> {
         options("comeback-a"),
         TestClip::default(),
     )?;
-    pair(&a, &b).await?;
+    pair_mine(&a, &b).await?;
     assert!(connected(&mut a, &mut b).await);
 
     // The "restarted" B: same key and paired list, new engine and connection.
@@ -1310,7 +1318,7 @@ async fn a_third_device_joins_without_disturbing_the_first() -> anyhow::Result<(
     let mut c = start(0, "other-c")?;
     let mut b = start(1, "other-b")?;
     let mut a = start(2, "other-a")?;
-    pair(&a, &b).await?;
+    pair_mine(&a, &b).await?;
     assert!(connected(&mut a, &mut b).await);
     let bid = b.id;
     // Records any moment A did not show B connected.
@@ -1326,7 +1334,7 @@ async fn a_third_device_joins_without_disturbing_the_first() -> anyhow::Result<(
             }
         })
     };
-    pair(&a, &c).await?;
+    pair_mine(&a, &c).await?;
     assert!(
         connected(&mut a, &mut c).await,
         "C gets a session of its own"
@@ -1838,6 +1846,112 @@ async fn switching_to_private_leaves_no_window() -> anyhow::Result<()> {
     );
     let saved = std::fs::read_to_string(a.dir.join("trust")).unwrap_or_default();
     assert!(!saved.contains(&stranger.to_string()), "nothing written");
+    stop(&[&a, &b]);
+    Ok(())
+}
+
+fn shown_trust(d: &Dev, id: EndpointId) -> Option<(config::Owner, bool, bool)> {
+    d.handle
+        .status()
+        .devices
+        .iter()
+        .find(|x| x.id == id)
+        .map(|x| (x.owner, x.auto, x.passwords_allowed))
+}
+
+/// 2g: a fresh pairing is private on both sides until the user answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_pairing_is_unasked_on_both_sides() -> anyhow::Result<()> {
+    let mut a = dev("unasked-a")?;
+    let mut b = dev("unasked-b")?;
+    pair(&a, &b).await?;
+    assert!(connected(&mut a, &mut b).await);
+    for (me, other) in [(&a, &b), (&b, &a)] {
+        let t = config::Trust::load(&me.dir)?.get(&other.id);
+        assert_eq!(t, config::DeviceTrust::unasked());
+        assert_eq!(
+            shown_trust(me, other.id),
+            Some((config::Owner::Unasked, false, false))
+        );
+    }
+    a.clip.copy("before-the-answer");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(b.clip.writes_of("before-the-answer"), 0);
+    a.handle.answer_owner(b.id, true)?;
+    a.clip.copy("after-the-answer");
+    assert!(wait_clip(&b.clip, "after-the-answer").await);
+    assert_eq!(
+        shown_trust(&a, b.id).map(|t| t.0),
+        Some(config::Owner::Mine)
+    );
+    // "Someone else's" keeps both switches off.
+    a.handle.answer_owner(b.id, false)?;
+    assert_eq!(
+        shown_trust(&a, b.id),
+        Some((config::Owner::Others, false, false))
+    );
+    stop(&[&a, &b]);
+    Ok(())
+}
+
+/// 2g (review focus 4): an unanswered device is still private after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unasked_device_stays_private_after_restart() -> anyhow::Result<()> {
+    let mut a = dev("unasked-r-a")?;
+    let mut b = dev("unasked-r-b")?;
+    pair(&a, &b).await?;
+    assert!(connected(&mut a, &mut b).await);
+    let (adir, bid) = (a.dir.clone(), b.id);
+    a.handle.stop().await.map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        config::Trust::load(&adir)?.get(&bid),
+        config::DeviceTrust::unasked()
+    );
+    let mut a2 = start_dev(adir, options("unasked-r-a"), a.clip.clone())?;
+    a2.handle.add_addr(b.handle.endpoint_addr().await?);
+    b.handle.add_addr(a2.handle.endpoint_addr().await?);
+    assert!(wait_status(&mut a2, 30, |s| shows(s, bid)).await);
+    assert_eq!(
+        shown_trust(&a2, bid),
+        Some((config::Owner::Unasked, false, false))
+    );
+    a2.clip.copy("still-private");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(b.clip.writes_of("still-private"), 0);
+    stop(&[&a2, &b]);
+    Ok(())
+}
+
+/// 2g: pairing a known device again leaves its answer and switches alone, and
+/// a forgotten device that pairs again starts over as unasked.
+#[tokio::test(flavor = "multi_thread")]
+async fn repairing_a_known_device_keeps_its_switches() -> anyhow::Result<()> {
+    let a = dev("repair-a")?;
+    let b = dev("repair-b")?;
+    pair(&a, &b).await?;
+    let friend = config::DeviceTrust {
+        owner: config::Owner::Others,
+        auto: true,
+        passwords: false,
+    };
+    a.handle.set_trust(b.id, friend)?;
+    pair(&a, &b).await?;
+    assert_eq!(config::Trust::load(&a.dir)?.get(&b.id), friend);
+    assert_eq!(
+        config::Trust::load(&b.dir)?.get(&a.id),
+        config::DeviceTrust::unasked(),
+        "B never answered"
+    );
+    // Forgotten, then paired again: a new pairing, asked again.
+    assert!(a.handle.forget(b.id)?);
+    config::Trust::update(&a.dir, |t| {
+        t.mark_forgotten(b.id);
+        ((), true)
+    })?;
+    pair(&a, &b).await?;
+    let t = config::Trust::load(&a.dir)?;
+    assert_eq!(t.get(&b.id), config::DeviceTrust::unasked());
+    assert!(!t.is_forgotten(&b.id));
     stop(&[&a, &b]);
     Ok(())
 }

@@ -134,9 +134,24 @@ impl PairStore for FileStore {
     fn save(&self, peer: &Paired) -> anyhow::Result<Receipt> {
         let mut open = self.lock();
         let fresh = self.next.fetch_add(1, Ordering::SeqCst);
-        let generation = config::Paired::update(&self.dir, |list| {
-            (list.set_pending(peer.id, &peer.name, fresh), true)
+        let (generation, known) = config::Paired::update(&self.dir, |list| {
+            let known = list.contains(&peer.id);
+            ((list.set_pending(peer.id, &peer.name, fresh), known), true)
         })?;
+        if !known {
+            // A new device starts private, and is asked whose it is. Written
+            // now, while the pending line keeps it untrusted, so there is never
+            // a moment where it is trusted for sync without this line (no line
+            // would read as "my device"). Fails closed: on an error the pending
+            // line stays and the device stays untrusted. A known device keeps
+            // its line; a forgotten one starts over.
+            config::Trust::update(&self.dir, |t| {
+                t.set(peer.id, config::DeviceTrust::unasked());
+                t.clear_forgotten(&peer.id);
+                ((), true)
+            })
+            .map_err(|e| e.context("the new device's settings could not be saved"))?;
+        }
         *open.entry((peer.id, generation)).or_insert(0) += 1;
         Ok(generation)
     }
@@ -165,11 +180,19 @@ impl PairStore for FileStore {
         }
         let undone = config::Paired::update(&self.dir, |list| {
             let changed = list.drop_pending(&peer.id, generation);
-            ((), changed)
+            // A device that was never confirmed leaves nothing behind.
+            (changed && !list.contains(&peer.id), changed)
         });
-        if let Err(e) = undone {
+        match undone {
+            Ok(true) => {
+                let _ = config::Trust::update(&self.dir, |t| {
+                    t.remove(&peer.id);
+                    ((), true)
+                });
+            }
+            Ok(_) => {}
             // Fail closed: the pending line stays, the device is not trusted.
-            eprintln!("could not take back the pairing (it stays untrusted): {e:#}");
+            Err(e) => eprintln!("could not take back the pairing (it stays untrusted): {e:#}"),
         }
     }
 }
@@ -721,6 +744,43 @@ mod tests {
         assert!(!l.contains(&id(2)) && l.pending.is_empty());
         assert!(l.trusts(&id(1)), "the pairing from before stays");
         assert_eq!(l.name(&id(1)), "Old Mac");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A new device has its `unasked` line before it is ever trusted for sync;
+    /// a known device keeps its line; taking back a new pairing leaves no line.
+    #[test]
+    fn a_new_device_is_unasked_before_it_is_trusted() {
+        let dir = scratch("unasked");
+        let trust = |n: u8| config::Trust::load(&dir).unwrap().get(&id(n));
+        config::Paired::update(&dir, |l| {
+            l.add(id(1), "Old Mac");
+            ((), true)
+        })
+        .unwrap();
+        config::Trust::update(&dir, |t| {
+            t.set(id(1), config::DeviceTrust::others());
+            t.mark_forgotten(id(2));
+            ((), true)
+        })
+        .unwrap();
+        let s = FileStore::new(&dir);
+        let known = peer(1, "Old Mac");
+        let k = s.save(&known).unwrap();
+        s.keep(&known, k);
+        assert_eq!(trust(1), config::DeviceTrust::others(), "kept as it was");
+        let new = peer(2, "Phone");
+        let n = s.save(&new).unwrap();
+        assert!(!list(&dir).trusts(&id(2)));
+        assert_eq!(trust(2), config::DeviceTrust::unasked(), "before the keep");
+        assert!(!config::Trust::load(&dir).unwrap().is_forgotten(&id(2)));
+        s.undo(&new, n);
+        let text = std::fs::read_to_string(dir.join("trust")).unwrap();
+        assert!(!text.contains(&id(2).to_string()), "{text}");
+        let n = s.save(&new).unwrap();
+        s.keep(&new, n);
+        assert!(list(&dir).trusts(&id(2)));
+        assert_eq!(trust(2), config::DeviceTrust::unasked());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

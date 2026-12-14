@@ -551,6 +551,11 @@ impl Trust {
                     _ => {}
                 }
             }
+            if d.owner == Owner::Unasked {
+                // Whatever the switches say, an unanswered device is private.
+                d.auto = false;
+                d.passwords = false;
+            }
             t.set(id, d);
         }
         t
@@ -863,7 +868,7 @@ passwords=on"
             id(2)
         ));
         assert_eq!(t.get(&id(1)), DeviceTrust::others());
-        assert_eq!(t.get(&id(2)).owner, Owner::Unasked);
+        assert_eq!(t.get(&id(2)), DeviceTrust::unasked());
     }
 
     #[test]
