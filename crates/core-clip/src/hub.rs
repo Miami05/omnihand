@@ -168,8 +168,9 @@ pub async fn run_hub<C: Clipboard>(
                 None => break, // the engine is done with us
                 Some(LinkCmd::Up { peer, tx, rx, policy }) => out.up(peer, tx, rx, policy),
                 Some(LinkCmd::Policy { peer, policy }) => {
-                    if let Some(link) = out.links.get_mut(&peer) {
-                        link.policy = policy;
+                    // The writer reads it too: a frame already queued obeys it.
+                    if let Some(link) = out.links.get(&peer) {
+                        link.policy.send_replace(policy);
                     }
                 }
                 Some(LinkCmd::Down { peer }) => {
@@ -180,12 +181,7 @@ pub async fn run_hub<C: Clipboard>(
             msg = from_links.recv() => match msg {
                 // The hub keeps a sender itself, so this never ends.
                 None => continue,
-                Some(FromLink::Ended(peer, generation, error)) => {
-                    if out.links.get(&peer).is_some_and(|l| l.generation == generation) {
-                        out.links.remove(&peer);
-                        out.report(HubEvent::LinkEnded { peer, error });
-                    }
-                }
+                Some(FromLink::Ended(peer, generation, error)) => out.ended(peer, generation, error),
                 // From a link that was replaced or ended meanwhile.
                 Some(FromLink::Clip(peer, generation, _))
                     if !out.links.get(&peer).is_some_and(|l| l.generation == generation) => {}
@@ -315,6 +311,9 @@ struct Held {
 /// accepts passwords. The peers already served are never served again, and a
 /// newer copy replaces it (this one is then never sent).
 struct Waiting {
+    /// How it was first handled. A marked password stays one even if its
+    /// marker disappears while it waits, so it is never held for plain text.
+    kind: Kind,
     /// Hash of the text and the change token it was read with.
     key: (blake3::Hash, Option<u64>),
     /// The automatic links when the copy was first handled.
@@ -333,6 +332,9 @@ struct Waiting {
 struct Frame {
     text: Arc<str>,
     sensitive: bool,
+    /// Sent because the link receives copies automatically (dropped if that is
+    /// switched off before it is written), not on the user's request.
+    auto: bool,
 }
 
 /// What reader and writer tasks tell the hub. `u64` is the link's generation,
@@ -346,7 +348,8 @@ enum FromLink {
 /// connection.
 struct Link {
     generation: u64,
-    policy: LinkPolicy,
+    /// The link's switches; its writer reads them live too.
+    policy: watch::Sender<LinkPolicy>,
     /// What the peer said about passwords (the writer owns the sender).
     info: ClipLink,
     queue: mpsc::Sender<Frame>,
@@ -357,6 +360,9 @@ struct Link {
 }
 
 impl Link {
+    fn policy(&self) -> LinkPolicy {
+        *self.policy.borrow()
+    }
     /// Ends the link; the returned task finishes once the connection is closed.
     fn close(self) -> tokio::task::JoinHandle<()> {
         self.writer
@@ -406,18 +412,32 @@ impl Outbox {
     fn auto_peers(&self) -> Vec<EndpointId> {
         self.links
             .iter()
-            .filter(|(_, l)| l.policy.auto)
+            .filter(|(_, l)| l.policy().auto)
             .map(|(p, _)| *p)
             .collect()
     }
-    /// Hands one frame to `peer`'s writer without ever waiting for it.
-    fn enqueue(&self, peer: &EndpointId, text: &Arc<str>, sensitive: bool) {
+    /// A link's reader or writer ended. Only the current link of `peer` counts:
+    /// a late end from a link that was replaced meanwhile is ignored.
+    fn ended(&mut self, peer: EndpointId, generation: u64, error: Option<String>) {
+        if self
+            .links
+            .get(&peer)
+            .is_some_and(|l| l.generation == generation)
+        {
+            self.links.remove(&peer);
+            self.report(HubEvent::LinkEnded { peer, error });
+        }
+    }
+    /// Hands one frame to `peer`'s writer without ever waiting for it. `auto`:
+    /// sent because the link receives copies automatically.
+    fn enqueue(&self, peer: &EndpointId, text: &Arc<str>, sensitive: bool, auto: bool) {
         let Some(link) = self.links.get(peer) else {
             return;
         };
         let frame = Frame {
             text: text.clone(),
             sensitive,
+            auto,
         };
         match link.queue.try_send(frame) {
             Ok(()) => {}
@@ -436,11 +456,16 @@ impl Outbox {
         let info = tx.link();
         let (queue, frames) = mpsc::channel(LINK_QUEUE);
         let (stop, stopped) = oneshot::channel();
+        let (policy, live_policy) = watch::channel(policy);
         let to_hub = self.from_links.clone();
         let writer = tokio::spawn(write_link(
             tx,
             frames,
-            self.announce.subscribe(),
+            Live {
+                announce: self.announce.subscribe(),
+                ctl: self.live.clone(),
+                policy: live_policy,
+            },
             stopped,
             peer,
             generation,
@@ -477,39 +502,64 @@ impl Outbox {
     }
 }
 
+/// The settings a writer checks right before writing a frame, since a frame
+/// may wait in the queue while they change.
+struct Live {
+    /// This device's password setting as the writer announces it.
+    announce: watch::Receiver<bool>,
+    /// This device's settings ("Also sync passwords").
+    ctl: watch::Receiver<Control>,
+    /// The link's own switches.
+    policy: watch::Receiver<LinkPolicy>,
+}
+
+impl Live {
+    /// May `frame` still be written now? A password only while this device's
+    /// setting, the link's password switch and the peer all still allow it; an
+    /// automatic copy only while the link still receives copies automatically.
+    fn allows(&self, frame: &Frame, peer_accepts: bool) -> bool {
+        let policy = *self.policy.borrow();
+        if frame.auto && !policy.auto {
+            return false;
+        }
+        !frame.sensitive || (self.ctl.borrow().passwords && policy.passwords && peer_accepts)
+    }
+}
+
 /// One link's writer: announces this device's password setting (first, and on
-/// every change), then sends queued frames. Closes the connection when it ends;
-/// reports an error to the hub.
+/// every change), then sends queued frames that are still allowed (see
+/// [`Live::allows`]). Closes the connection when it ends; reports an error to
+/// the hub.
 async fn write_link(
     mut tx: ClipTx,
     mut frames: mpsc::Receiver<Frame>,
-    mut announce: watch::Receiver<bool>,
+    mut live: Live,
     stop: oneshot::Receiver<()>,
     peer: EndpointId,
     generation: u64,
     to_hub: mpsc::Sender<FromLink>,
 ) {
     let work = async {
-        let now = *announce.borrow_and_update();
+        let now = *live.announce.borrow_and_update();
         tx.announce(now).await?;
         loop {
             tokio::select! {
                 biased;
-                changed = announce.changed() => {
+                changed = live.announce.changed() => {
                     if changed.is_err() {
                         return anyhow::Ok(()); // the hub is gone
                     }
-                    let now = *announce.borrow_and_update();
+                    let now = *live.announce.borrow_and_update();
                     tx.announce(now).await?;
                 }
                 frame = frames.recv() => {
                     let Some(frame) = frame else {
                         return Ok(()); // the link was ended
                     };
-                    // The peer may have stopped accepting passwords since the
-                    // frame was queued: drop it, the link stays.
-                    if frame.sensitive && !tx.peer_accepts_passwords() {
-                        eprintln!("did not send a password to {peer} - it no longer accepts passwords");
+                    // The settings may have changed since the frame was
+                    // queued: drop it, the link stays.
+                    if !live.allows(&frame, tx.peer_accepts_passwords()) {
+                        eprintln!("dropped a queued clip for {peer} - the settings changed meanwhile");
                         continue;
                     }
                     tx.send_clip(&frame.text, frame.sensitive).await?;
@@ -674,7 +724,7 @@ fn text_copy(text: &str, app: Option<String>, guard: &mut LoopGuard, out: &mut O
     guard.sent(text);
     let text: Arc<str> = Arc::from(text);
     for peer in out.auto_peers() {
-        out.enqueue(&peer, &text, false);
+        out.enqueue(&peer, &text, false, true);
     }
 }
 
@@ -713,6 +763,7 @@ fn password_copy(
     let mut w = match out.waiting.take() {
         Some(w) if w.key == key => w,
         _ => Waiting {
+            kind,
             key,
             targets: out.auto_peers(),
             served: HashSet::new(),
@@ -721,6 +772,12 @@ fn password_copy(
             sent_any: false,
         },
     };
+    // Once marked, always marked: a marked copy whose marker went missing
+    // while it waited is never held for sending as plain text.
+    if kind == Kind::Marked {
+        w.kind = Kind::Marked;
+    }
+    let kind = w.kind;
     let passwords = out.passwords();
     let mut unknown = false;
     let mut send = Vec::new();
@@ -729,10 +786,10 @@ fn password_copy(
         if w.served.contains(peer) {
             continue;
         }
-        let Some(link) = out.links.get(peer).filter(|l| l.policy.auto) else {
+        let Some(link) = out.links.get(peer).filter(|l| l.policy().auto) else {
             continue; // gone, or no longer automatic
         };
-        let verdict = if passwords && link.policy.passwords {
+        let verdict = if passwords && link.policy().passwords {
             link.info.peer_passwords()
         } else {
             Some(false)
@@ -752,7 +809,7 @@ fn password_copy(
         eprintln!("sending a password (cleared on the other device after 30 s)");
         let shared: Arc<str> = Arc::from(text);
         for peer in &send {
-            out.enqueue(peer, &shared, true);
+            out.enqueue(peer, &shared, true, true);
         }
     }
     w.sent_any |= !send.is_empty();
@@ -875,7 +932,7 @@ fn send_held_copy(held: &mut Option<Held>, out: &mut Outbox) {
     out.local(SyncEvent::HeldCleared);
     let text: Arc<str> = Arc::from(item.text.as_str());
     for peer in &item.for_peers {
-        out.enqueue(peer, &text, false);
+        out.enqueue(peer, &text, false, false);
     }
 }
 
@@ -929,10 +986,11 @@ fn send_to<C: Clipboard>(clip: &mut C, peer: EndpointId, guard: &LoopGuard, out:
     }
     let text: Arc<str> = Arc::from(text);
     if !sensitive {
-        out.enqueue(&peer, &text, false);
-    } else if out.passwords() && link.policy.passwords && link.info.peer_passwords() == Some(true) {
+        out.enqueue(&peer, &text, false, false);
+    } else if out.passwords() && link.policy().passwords && link.info.peer_passwords() == Some(true)
+    {
         eprintln!("sending a password (cleared on the other device after 30 s)");
-        out.enqueue(&peer, &text, true);
+        out.enqueue(&peer, &text, true, false);
     } else {
         eprintln!("did not send a password to {peer} - it may not get passwords");
         out.report(HubEvent::Sync(peer, SyncEvent::PasswordHeldBack));
@@ -1040,12 +1098,40 @@ mod tests {
         id: EndpointId,
         tx: ClipTx,
         clips: mpsc::UnboundedReceiver<Clip>,
-        _rx_unread: Option<ClipRx>,
-        _reader: Option<JoinHandle<()>>,
+        clips_tx: mpsc::UnboundedSender<Clip>,
+        /// Not read yet (a stuck peer).
+        unread: Option<ClipRx>,
+        reader: Option<JoinHandle<()>>,
         node: Node,
     }
 
+    /// Reads every clip of `rx` into `to`; finishes when the connection ends.
+    fn spawn_reader(mut rx: ClipRx, to: mpsc::UnboundedSender<Clip>) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            while let Ok(Some(c)) = rx.recv().await {
+                if to.send(c).is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
     impl Far {
+        /// A stuck peer starts reading again.
+        fn start_reading(&mut self) {
+            let rx = self.unread.take().expect("not reading yet");
+            self.reader = Some(spawn_reader(rx, self.clips_tx.clone()));
+        }
+
+        /// Everything that arrives until nothing more comes for `quiet`.
+        async fn all(&mut self, quiet: Duration) -> Vec<Clip> {
+            let mut got = Vec::new();
+            while let Some(c) = self.next(quiet).await {
+                got.push(c);
+            }
+            got
+        }
+
         /// Next clip within `wait`, if any.
         async fn next(&mut self, wait: Duration) -> Option<Clip> {
             tokio::time::timeout(wait, self.clips.recv())
@@ -1099,12 +1185,10 @@ mod tests {
             }
         }
 
-        /// Connects a new far device, announces `accepts` from it (if any),
-        /// and hands the hub's side to the hub with `policy`.
-        async fn link(&self, policy: LinkPolicy, accepts: Option<bool>, read: bool) -> Far {
-            let far_node = Node::bind(false).await.unwrap();
-            let addr = far_node.addr();
-            let (mine, theirs) = tokio::join!(self.node.connect_clip(addr), async {
+        /// Opens a clip channel from the hub's node to `far_node`: (hub side,
+        /// far side).
+        async fn connect(&self, far_node: &Node) -> ((ClipTx, ClipRx), (ClipTx, ClipRx)) {
+            let (mine, theirs) = tokio::join!(self.node.connect_clip(far_node.addr()), async {
                 far_node
                     .accept()
                     .await
@@ -1112,8 +1196,14 @@ mod tests {
                     .clip_channel()
                     .await
             });
-            let (tx, rx) = mine.unwrap();
-            let (mut far_tx, mut far_rx) = theirs.unwrap();
+            (mine.unwrap(), theirs.unwrap())
+        }
+
+        /// Connects a new far device, announces `accepts` from it (if any),
+        /// and hands the hub's side to the hub with `policy`.
+        async fn link(&self, policy: LinkPolicy, accepts: Option<bool>, read: bool) -> Far {
+            let far_node = Node::bind(false).await.unwrap();
+            let ((tx, rx), (mut far_tx, far_rx)) = self.connect(&far_node).await;
             if let Some(a) = accepts {
                 far_tx.announce(a).await.unwrap();
             }
@@ -1130,14 +1220,7 @@ mod tests {
                 .unwrap();
             let (clips_tx, clips) = mpsc::unbounded_channel();
             let (reader, unread) = if read {
-                let task = tokio::spawn(async move {
-                    while let Ok(Some(c)) = far_rx.recv().await {
-                        if clips_tx.send(c).is_err() {
-                            break;
-                        }
-                    }
-                });
-                (Some(task), None)
+                (Some(spawn_reader(far_rx, clips_tx.clone())), None)
             } else {
                 (None, Some(far_rx))
             };
@@ -1145,10 +1228,34 @@ mod tests {
                 id: peer,
                 tx: far_tx,
                 clips,
-                _rx_unread: unread,
-                _reader: reader,
+                clips_tx,
+                unread,
+                reader,
                 node: far_node,
             }
+        }
+
+        /// A second `Up` for the same far device over a new connection. Its
+        /// clips from now on come from the new connection; returns the reader
+        /// of the old one.
+        async fn relink(&self, far: &mut Far, policy: LinkPolicy) -> JoinHandle<()> {
+            let ((tx, rx), (far_tx, far_rx)) = self.connect(&far.node).await;
+            self.cmds
+                .send(LinkCmd::Up {
+                    peer: far.id,
+                    tx,
+                    rx,
+                    policy,
+                })
+                .await
+                .unwrap();
+            far.tx = far_tx;
+            let (clips_tx, clips) = mpsc::unbounded_channel();
+            far.clips = clips;
+            far.clips_tx = clips_tx.clone();
+            far.reader
+                .replace(spawn_reader(far_rx, clips_tx))
+                .expect("was reading")
         }
 
         /// Gives the hub a moment to take in links and announcements.
@@ -1396,6 +1503,11 @@ mod tests {
             );
         }
         assert!(!rig.hub.is_finished(), "the hub keeps running");
+        // B really was stuck: its window and queue filled, so frames were dropped.
+        let mut b = b;
+        b.start_reading();
+        let got = b.all(QUIET).await.len();
+        assert!(got < 20, "B was stuck, yet got all {got} copies");
         rig.finish(vec![a, b]).await;
     }
 
@@ -1443,5 +1555,288 @@ mod tests {
         rig.copy("after-b");
         assert_eq!(a.next(SOON).await, Some(text("after-b")));
         rig.finish(vec![a]).await;
+    }
+
+    /// Short labels for long texts, so a failing assert stays readable.
+    fn short(texts: &[String]) -> Vec<String> {
+        texts
+            .iter()
+            .map(|t| {
+                format!(
+                    "{}..({} bytes)",
+                    t.chars().take(16).collect::<String>(),
+                    t.len()
+                )
+            })
+            .collect()
+    }
+
+    /// Fills B's stream window with large normal copies while B does not read,
+    /// so the next frames for B wait in its queue. A (reading) paces it.
+    async fn jam(rig: &Rig, a: &mut Far) -> Vec<String> {
+        let filler = "j".repeat(900_000);
+        let mut sent = Vec::new();
+        for i in 0..6 {
+            let t = format!("{i}{filler}");
+            rig.copy(&t);
+            // Pacing only (no timing claim): big frames can be slow under load.
+            let got = a.next(SOON * 2).await;
+            assert!(got.is_some_and(|c| c.text == t), "jam copy {i} reached A");
+            sent.push(t);
+        }
+        sent
+    }
+
+    /// B is stuck with a password queued for it; `change` then takes its
+    /// permission away; once B reads again, no password arrives.
+    async fn queued_password_then(change: impl AsyncFnOnce(&Rig, EndpointId)) {
+        let mut rig = Rig::new(true).await;
+        // A refuses passwords, so a password copy is reported for A once it
+        // has been queued for B.
+        let mut a = rig.link(ALL, Some(false), true).await;
+        let mut b = rig.link(ALL, Some(true), false).await;
+        rig.settle().await;
+        let jammed = jam(&rig, &mut a).await;
+        rig.clip.set_sensitive(true);
+        rig.copy(PASSWORD);
+        assert!(
+            rig.wait_event(&HubEvent::Sync(a.id, SyncEvent::PasswordHeldBack), SOON)
+                .await
+        );
+        change(&rig, b.id).await;
+        rig.settle().await;
+        b.start_reading();
+        let got = b.all(Duration::from_secs(1)).await;
+        assert!(
+            got.iter().all(|c| !c.sensitive),
+            "a queued password must not go out after permission was taken away"
+        );
+        let texts: Vec<_> = got.iter().map(|c| c.text.clone()).collect();
+        assert_eq!(
+            short(&texts),
+            short(&jammed),
+            "the normal copies all arrived (none dropped)"
+        );
+        rig.finish(vec![a, b]).await;
+    }
+
+    #[tokio::test]
+    async fn a_queued_password_is_dropped_when_passwords_turn_off() {
+        queued_password_then(async |rig: &Rig, _| {
+            rig.ctl.send_modify(|c| c.passwords = false);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_queued_password_is_dropped_when_the_link_switch_turns_off() {
+        queued_password_then(async |rig: &Rig, b| {
+            let policy = LinkPolicy {
+                auto: true,
+                passwords: false,
+            };
+            rig.cmds
+                .send(LinkCmd::Policy { peer: b, policy })
+                .await
+                .unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_queued_copy_is_dropped_when_auto_turns_off_but_send_to_still_goes() {
+        let rig = Rig::new(false).await;
+        let mut a = rig.link(ALL, None, true).await;
+        let mut b = rig.link(ALL, None, false).await;
+        rig.settle().await;
+        let jammed = jam(&rig, &mut a).await;
+        rig.copy("queued-automatically");
+        assert_eq!(a.next(SOON).await, Some(text("queued-automatically")));
+        let off = LinkPolicy {
+            auto: false,
+            passwords: true,
+        };
+        rig.cmds
+            .send(LinkCmd::Policy {
+                peer: b.id,
+                policy: off,
+            })
+            .await
+            .unwrap();
+        rig.settle().await;
+        rig.copy("sent-on-purpose");
+        assert_eq!(a.next(SOON).await, Some(text("sent-on-purpose")));
+        rig.cmds.send(LinkCmd::SendTo { peer: b.id }).await.unwrap();
+        rig.settle().await;
+        b.start_reading();
+        let got: Vec<_> = b
+            .all(Duration::from_secs(1))
+            .await
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        // Automatic frames still queued when auto went off are dropped (only
+        // those already on the wire arrive); the deliberate one goes out once.
+        assert!(
+            !got.iter().any(|t| t == "queued-automatically"),
+            "{:?}",
+            short(&got)
+        );
+        assert!(
+            got.len() <= jammed.len(),
+            "queued automatic copies were dropped: {:?}",
+            short(&got)
+        );
+        assert_eq!(
+            got.iter().filter(|t| *t == "sent-on-purpose").count(),
+            1,
+            "{:?}",
+            short(&got)
+        );
+        assert_eq!(got.last().map(String::as_str), Some("sent-on-purpose"));
+        rig.finish(vec![a, b]).await;
+    }
+
+    #[tokio::test]
+    async fn a_policy_change_applies_to_the_next_copy() {
+        let rig = Rig::new(false).await;
+        let mut a = rig.link(ALL, None, true).await;
+        rig.settle().await;
+        let peer = a.id;
+        let set = |auto| LinkCmd::Policy {
+            peer,
+            policy: LinkPolicy {
+                auto,
+                passwords: true,
+            },
+        };
+        rig.cmds.send(set(false)).await.unwrap();
+        rig.settle().await;
+        rig.copy("while-off");
+        a.nothing(QUIET, "auto off").await;
+        rig.cmds.send(set(true)).await.unwrap();
+        rig.settle().await;
+        rig.copy("while-on");
+        assert_eq!(a.next(SOON).await, Some(text("while-on")));
+        rig.finish(vec![a]).await;
+    }
+
+    #[tokio::test]
+    async fn down_ends_only_that_link_and_reports_nothing() {
+        let mut rig = Rig::new(false).await;
+        let mut a = rig.link(ALL, None, true).await;
+        let mut b = rig.link(ALL, None, true).await;
+        rig.settle().await;
+        rig.cmds.send(LinkCmd::Down { peer: b.id }).await.unwrap();
+        let reader = b.reader.take().unwrap();
+        let closed = tokio::time::timeout(SOON, reader).await;
+        assert!(closed.is_ok(), "B's connection was closed");
+        rig.copy("after-down");
+        assert_eq!(a.next(SOON).await, Some(text("after-down")));
+        b.nothing(QUIET, "B is down").await;
+        let ended = rig
+            .drain()
+            .into_iter()
+            .filter(|e| matches!(e, HubEvent::LinkEnded { .. }))
+            .count();
+        assert_eq!(ended, 0, "Down is not reported back");
+        rig.finish(vec![a, b]).await;
+    }
+
+    #[tokio::test]
+    async fn a_second_up_replaces_the_link() {
+        let mut rig = Rig::new(false).await;
+        let mut a = rig.link(ALL, None, true).await;
+        rig.settle().await;
+        let old = rig.relink(&mut a, ALL).await;
+        let closed = tokio::time::timeout(SOON, old).await;
+        assert!(closed.is_ok(), "the old connection was closed");
+        rig.settle().await;
+        rig.copy("over-the-new-link");
+        assert_eq!(a.next(SOON).await, Some(text("over-the-new-link")));
+        a.nothing(QUIET, "sent once").await;
+        let ended = rig
+            .drain()
+            .into_iter()
+            .filter(|e| matches!(e, HubEvent::LinkEnded { .. }))
+            .count();
+        assert_eq!(ended, 0, "a replaced link is not reported as ended");
+        rig.finish(vec![a]).await;
+    }
+
+    #[tokio::test]
+    async fn a_late_end_from_a_replaced_link_is_ignored() {
+        // Driven directly: the late end only happens when the old link's end
+        // is already queued while the new link comes up.
+        let rig = Rig::new(false).await;
+        let far_node = Node::bind(false).await.unwrap();
+        let (live_tx, live) = watch::channel(Control::default());
+        let (events, mut seen) = mpsc::unbounded_channel();
+        let (from_links, _from) = mpsc::channel(16);
+        let mut out = Outbox {
+            links: HashMap::new(),
+            live,
+            seen_pauses: 0,
+            events: Some(events),
+            held_ttl: crate::sync::HELD_TTL,
+            announce: watch::channel(false).0,
+            waiting: None,
+            from_links,
+            next_gen: 0,
+        };
+        let ((tx1, rx1), _far1) = rig.connect(&far_node).await;
+        let peer = tx1.peer_id();
+        out.up(peer, tx1, rx1, ALL);
+        let old = out.links[&peer].generation;
+        let ((tx2, rx2), _far2) = rig.connect(&far_node).await;
+        out.up(peer, tx2, rx2, ALL);
+        let new = out.links[&peer].generation;
+        assert_ne!(old, new);
+        out.ended(peer, old, Some("old link broke".into()));
+        assert!(seen.try_recv().is_err(), "no LinkEnded for the old link");
+        assert_eq!(out.links[&peer].generation, new, "the new link stays");
+        out.ended(peer, new, None);
+        assert_eq!(
+            seen.try_recv().ok(),
+            Some(HubEvent::LinkEnded { peer, error: None })
+        );
+        assert!(out.links.is_empty());
+        drop(live_tx);
+        far_node.close().await;
+        rig.finish(vec![]).await;
+    }
+
+    #[tokio::test]
+    async fn a_marked_copy_stays_a_password_while_it_waits() {
+        let mut rig = Rig::new(true).await;
+        // A refuses at once; B has not answered yet, so the copy waits for B.
+        let mut a = rig.link(ALL, Some(false), true).await;
+        let mut b = rig.link(ALL, None, true).await;
+        rig.settle().await;
+        rig.clip.set_sensitive(true);
+        rig.copy(PASSWORD);
+        assert!(
+            rig.wait_event(&HubEvent::Sync(a.id, SyncEvent::PasswordHeldBack), SOON)
+                .await
+        );
+        // The marker disappears while the copy waits for B.
+        rig.clip.set_sensitive(false);
+        rig.settle().await;
+        b.tx.announce(false).await.unwrap();
+        assert!(
+            rig.wait_event(&HubEvent::Sync(b.id, SyncEvent::PasswordHeldBack), SOON)
+                .await,
+            "B is told it was held back as a password"
+        );
+        rig.ctl.send_modify(|c| c.request_send_held());
+        b.nothing(QUIET, "never sent as plain text").await;
+        a.nothing(Duration::from_millis(50), "never sent as plain text")
+            .await;
+        let suspect = rig
+            .drain()
+            .into_iter()
+            .any(|e| matches!(e, HubEvent::Local(SyncEvent::SuspectHeld { .. })));
+        assert!(!suspect, "a marked password is never held for plain text");
+        rig.finish(vec![a, b]).await;
     }
 }
