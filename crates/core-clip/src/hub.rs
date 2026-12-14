@@ -931,8 +931,11 @@ fn clean_copy<C: Clipboard>(
 
 /// The user asked to send the held suspect copy as normal text. Sends the HELD
 /// text, never what is on the clipboard now, only while it has not run out, and
-/// only to the links it was held for that are still up. The loop guard is left
-/// alone: what is on the clipboard now keeps its state.
+/// only to the links it was held for that are still up AND still receive copies
+/// automatically (the button names no device, so a device whose switch went off
+/// meanwhile, or whose link came back stricter, gets nothing). The frames are
+/// automatic, so the writer checks the switch again at the moment of sending.
+/// The loop guard is left alone: what is on the clipboard now keeps its state.
 fn send_held_copy(held: &mut Option<Held>, out: &mut Outbox) {
     let Some(item) = held.take_if(|h| h.until > Instant::now()) else {
         // Nothing held, or it ran out: the timer reports that.
@@ -945,7 +948,9 @@ fn send_held_copy(held: &mut Option<Held>, out: &mut Outbox) {
     out.local(SyncEvent::HeldCleared);
     let text: Arc<str> = Arc::from(item.text.as_str());
     for peer in &item.for_peers {
-        out.enqueue(peer, &text, false, false);
+        if out.links.get(peer).is_some_and(|l| l.policy().auto) {
+            out.enqueue(peer, &text, false, true);
+        }
     }
 }
 
@@ -1473,6 +1478,36 @@ mod tests {
         a.nothing(Duration::from_millis(50), "A already has it")
             .await;
         rig.finish(vec![a, b]).await;
+    }
+
+    #[tokio::test]
+    async fn a_held_copy_skips_a_device_whose_auto_turned_off_meanwhile() {
+        let mut rig = Rig::new(true).await;
+        let mut b = rig.link(ALL, Some(false), true).await;
+        let mut c = rig.link(ALL, Some(false), true).await;
+        rig.settle().await;
+        rig.clip.set_suspect(true);
+        rig.copy(PASSWORD);
+        assert!(
+            rig.wait_event(&HubEvent::Local(SyncEvent::SuspectHeld { app: None }), SOON)
+                .await
+        );
+        // During the hold the user turns "receives automatically" off for B.
+        rig.cmds
+            .send(LinkCmd::Policy {
+                peer: b.id,
+                policy: LinkPolicy {
+                    auto: false,
+                    passwords: true,
+                },
+            })
+            .await
+            .unwrap();
+        rig.settle().await;
+        rig.ctl.send_modify(|c| c.request_send_held());
+        assert_eq!(c.next(SOON).await, Some(text(PASSWORD)));
+        b.nothing(QUIET, "B's auto is off now").await;
+        rig.finish(vec![b, c]).await;
     }
 
     #[tokio::test]
