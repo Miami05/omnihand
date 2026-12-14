@@ -292,9 +292,18 @@ struct Shared {
     /// A timed pause ends only if nothing changed the pause since it began, so
     /// it never ends one the user set by hand.
     pause_gen: Mutex<u64>,
+    /// The way to the sync hub's links, once the engine runs one (see
+    /// [`EngineHandle::set_trust`], [`EngineHandle::send_to`]).
+    links: Mutex<Option<mpsc::Sender<LinkCmd>>>,
 }
 
 impl Shared {
+    /// Hands a command to the hub; false if there is no hub or its queue is full.
+    fn link_cmd(&self, cmd: LinkCmd) -> bool {
+        let links = self.links.lock().unwrap_or_else(|p| p.into_inner());
+        links.as_ref().is_some_and(|l| l.try_send(cmd).is_ok())
+    }
+
     /// Ends the timed pause of generation `gen_`, if nothing changed the pause
     /// since (see [`Shared::pause_gen`]).
     fn end_timed_pause(&self, gen_: u64) {
@@ -410,6 +419,7 @@ where
         ignore: ignore.clone(),
         ignore_edit: Mutex::new(()),
         pause_gen: Mutex::new(0),
+        links: Mutex::new(None),
     });
     let (cmd, cmd_rx) = mpsc::unbounded_channel();
     if let Some(ends) = timed {
@@ -612,6 +622,50 @@ impl EngineHandle {
         Ok(removed)
     }
 
+    /// Saves a device's switches ("Receives my copies automatically", "Also
+    /// receives my passwords", whose device it is) and applies them to its
+    /// running link at once. The status shows them right away. If the running
+    /// link could not be told (a full queue) the session manager does so
+    /// within a second.
+    pub fn set_trust(&self, id: EndpointId, t: config::DeviceTrust) -> anyhow::Result<()> {
+        let shared = self.shared();
+        config::Trust::update(&shared.dir, |trust| {
+            trust.set(id, t);
+            ((), true)
+        })
+        .map_err(|e| e.context("the device's settings could not be saved"))?;
+        shared.link_cmd(LinkCmd::Policy {
+            peer: id,
+            policy: LinkPolicy {
+                auto: t.auto,
+                passwords: t.passwords,
+            },
+        });
+        shared.status.send_modify(|s| {
+            for d in s.devices.iter_mut().filter(|d| d.id == id) {
+                d.owner = t.owner;
+                d.auto = t.auto;
+                d.passwords_allowed = t.passwords;
+            }
+        });
+        Ok(())
+    }
+
+    /// "Send clipboard to": sends the current clipboard text to this device
+    /// once, whatever its switches say. Fails if it is not connected. (A
+    /// password is only sent after the caller's own confirmation: that
+    /// dialog is the app's job.)
+    pub fn send_to(&self, id: EndpointId) -> anyhow::Result<()> {
+        let shared = self.shared();
+        if !shared.live.borrow().contains_key(&id) {
+            bail!("that device is not connected right now");
+        }
+        if !shared.link_cmd(LinkCmd::SendTo { peer: id }) {
+            bail!("omnihand is busy or has stopped - try again");
+        }
+        Ok(())
+    }
+
     /// Shows a new code: returns it at once; [`HostPairing::result`] tells how
     /// it ended. Replaces a pairing already in progress.
     pub async fn pair_host(&self) -> anyhow::Result<HostPairing> {
@@ -769,6 +823,7 @@ async fn run<C: EngineClipboard, F: FnOnce() -> anyhow::Result<C>>(
         // One hub for the whole run: it owns the clipboard loop and serves
         // every session; sessions come and go as its links.
         let (links, links_rx) = mpsc::channel(LINK_CMDS);
+        *shared.links.lock().unwrap_or_else(|p| p.into_inner()) = Some(links.clone());
         let (hub_tx, hub_events) = mpsc::unbounded_channel();
         let hub_opts = SyncOptions {
             poll: opts.poll,
@@ -1228,6 +1283,8 @@ struct Session {
     /// To learn whether it answered, what it says about passwords, and
     /// whether it refused us.
     link: ClipLink,
+    /// The policy the hub was last given for this link.
+    policy: LinkPolicy,
     /// It answered: shown as connected.
     answered: bool,
 }
@@ -1394,6 +1451,7 @@ impl Manager<'_> {
             Ok(p) => self.paired = p,
             Err(e) => eprintln!("{e:#} - trying again in a moment"),
         }
+        self.refresh_policies();
         let gone: Vec<EndpointId> = self
             .sessions
             .keys()
@@ -1433,6 +1491,33 @@ impl Manager<'_> {
             let task =
                 opening.spawn(async move { Opening::Dialed(id, node.connect_clip(id).await) });
             self.dial_tasks.insert(task.id(), id);
+        }
+    }
+
+    /// Gives the hub the saved switches of every running link whose policy
+    /// differs (the switch was set while the hub's queue was full, or the file
+    /// was edited by hand). Unreadable: nothing changes.
+    fn refresh_policies(&mut self) {
+        let Ok(trust) = config::Trust::load(&self.shared.dir) else {
+            return;
+        };
+        for (peer, s) in self.sessions.iter_mut() {
+            let t = trust.get(peer);
+            let policy = LinkPolicy {
+                auto: t.auto,
+                passwords: t.passwords,
+            };
+            if policy != s.policy
+                && self
+                    .links
+                    .try_send(LinkCmd::Policy {
+                        peer: *peer,
+                        policy,
+                    })
+                    .is_ok()
+            {
+                s.policy = policy;
+            }
         }
     }
 
@@ -1480,6 +1565,7 @@ impl Manager<'_> {
         let session = Session {
             name: name.clone(),
             link,
+            policy,
             answered: false,
         };
         if self.sessions.insert(peer, session).is_some() {

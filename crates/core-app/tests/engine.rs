@@ -1661,3 +1661,141 @@ async fn an_unreadable_paired_list_does_not_stop_sync() -> anyhow::Result<()> {
     stop(&[&a, &b]);
     Ok(())
 }
+
+/// Three connected devices; A treats C as someone else's device.
+async fn three_with_c_foreign(tag: &str) -> anyhow::Result<(Dev, Dev, Dev)> {
+    let mut devs = vec![
+        dev(&format!("{tag}-a"))?,
+        dev(&format!("{tag}-b"))?,
+        dev(&format!("{tag}-c"))?,
+    ];
+    write_mesh(&devs).await?;
+    for d in devs.iter_mut() {
+        assert!(wait_status(d, 30, |s| s.connected_count == 2).await);
+    }
+    let c = devs.pop().unwrap();
+    let b = devs.pop().unwrap();
+    let a = devs.pop().unwrap();
+    a.handle.set_trust(c.id, config::DeviceTrust::others())?;
+    Ok((a, b, c))
+}
+
+/// 2g: a device marked as someone else's gets nothing without being asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn someone_elses_device_gets_nothing_automatically() -> anyhow::Result<()> {
+    let (mut a, b, c) = three_with_c_foreign("trust-none").await?;
+    let cid = c.id;
+    let shown = a
+        .handle
+        .status()
+        .devices
+        .iter()
+        .find(|d| d.id == cid)
+        .map(|d| (d.owner, d.auto, d.passwords_allowed));
+    assert_eq!(shown, Some((config::Owner::Others, false, false)));
+    a.clip.copy("for-my-devices");
+    assert!(wait_clip(&b.clip, "for-my-devices").await);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(c.clip.writes_of("for-my-devices"), 0);
+    assert!(
+        wait_status(&mut a, 5, |s| shows(s, cid)).await,
+        "still connected"
+    );
+    stop(&[&a, &b, &c]);
+    Ok(())
+}
+
+/// 2g: "Send clipboard to" reaches only the chosen device.
+#[tokio::test(flavor = "multi_thread")]
+async fn send_to_reaches_only_the_chosen_device() -> anyhow::Result<()> {
+    let (a, b, c) = three_with_c_foreign("trust-send").await?;
+    a.handle.set_trust(b.id, config::DeviceTrust::others())?;
+    a.clip.copy("sent-on-purpose");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(b.clip.writes_of("sent-on-purpose"), 0);
+    a.handle.send_to(c.id)?;
+    assert!(wait_clip(&c.clip, "sent-on-purpose").await);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(b.clip.writes_of("sent-on-purpose"), 0, "B was not chosen");
+    assert_eq!(c.clip.writes_of("sent-on-purpose"), 1);
+    // Not connected (a device that is not paired at all): an error.
+    let stranger = config::device_key(&fresh_dir("trust-stranger"))?.public();
+    assert!(a.handle.send_to(stranger).is_err());
+    stop(&[&a, &b, &c]);
+    Ok(())
+}
+
+/// 2g: a switch takes effect at once, on the running link.
+#[tokio::test(flavor = "multi_thread")]
+async fn turning_auto_on_for_a_friend_takes_effect_live() -> anyhow::Result<()> {
+    let (a, b, c) = three_with_c_foreign("trust-live").await?;
+    for d in [&a, &b, &c] {
+        d.handle.set_passwords(true)?;
+    }
+    let friend = config::DeviceTrust {
+        owner: config::Owner::Others,
+        auto: true,
+        passwords: false,
+    };
+    a.handle.set_trust(c.id, friend)?;
+    let shown = a
+        .handle
+        .status()
+        .devices
+        .iter()
+        .find(|d| d.id == c.id)
+        .map(|d| d.auto);
+    assert_eq!(shown, Some(true), "the status does not wait");
+    a.clip.copy("hello-friend");
+    assert!(wait_clip(&c.clip, "hello-friend").await);
+    // A marked password: B (mine) gets it once both sides know passwords are
+    // on; C (passwords off for it) never does.
+    let mut arrived = false;
+    for i in 0..20 {
+        let pw = format!("Test-Pass-123!{i}");
+        a.clip.copy_password(&pw);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if b.clip.text().as_deref() == Some(pw.as_str()) {
+            arrived = true;
+            break;
+        }
+    }
+    assert!(arrived, "B gets the password");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        c.clip.all_writes() == 1,
+        "C only ever got the normal copy: {:?}",
+        c.clip.all_writes()
+    );
+    stop(&[&a, &b, &c]);
+    Ok(())
+}
+
+/// 2g: the switches are saved and read again after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn trust_survives_a_restart() -> anyhow::Result<()> {
+    let dir = fresh_dir("trust-restart");
+    let first = start_dev(dir.clone(), options("trust-restart"), TestClip::default())?;
+    let other = config::device_key(&fresh_dir("trust-restart-peer"))?.public();
+    config::Paired::update(&dir, |l| {
+        l.add(other, "peer");
+        ((), true)
+    })?;
+    let t = config::DeviceTrust {
+        owner: config::Owner::Others,
+        auto: true,
+        passwords: false,
+    };
+    first.handle.set_trust(other, t)?;
+    first.handle.stop().await.map_err(anyhow::Error::msg)?;
+    assert_eq!(config::Trust::load(&dir)?.get(&other), t);
+    let mut again = start_dev(dir.clone(), options("trust-restart"), TestClip::default())?;
+    assert!(
+        wait_status(&mut again, 10, |s| s.devices.iter().any(|d| d.id == other
+            && d.owner == config::Owner::Others
+            && d.auto))
+        .await
+    );
+    stop(&[&again]);
+    Ok(())
+}
