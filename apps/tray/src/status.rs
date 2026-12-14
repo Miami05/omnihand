@@ -2,8 +2,8 @@
 
 use std::time::{Duration, Instant};
 
-use core_app::config::Owner;
-use core_app::engine::{DeviceState, PairingState, Phase, Status};
+use core_app::config::{DeviceTrust, Owner};
+use core_app::engine::{DeviceState, DeviceStatus, PairingState, Phase, Status};
 use serde::Serialize;
 
 /// Asked once before "Also sync passwords" is switched on.
@@ -136,6 +136,21 @@ pub fn headline(s: &Status, start_error: Option<&str>) -> String {
             "Waiting for your devices".to_owned()
         }
         None => "No devices paired yet".to_owned(),
+    }
+}
+
+/// The trust to save when the user toggles a switch: the device's CURRENT
+/// trust with only the toggled field(s) (`Some`) replaced, so an owner answer
+/// or the other switch changed meanwhile is never overwritten.
+pub fn merged_trust(
+    cur: &DeviceStatus,
+    auto: Option<bool>,
+    passwords: Option<bool>,
+) -> DeviceTrust {
+    DeviceTrust {
+        owner: cur.owner,
+        auto: auto.unwrap_or(cur.auto),
+        passwords: passwords.unwrap_or(cur.passwords_allowed),
     }
 }
 
@@ -361,7 +376,6 @@ pub fn menu_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_app::engine::DeviceStatus;
 
     fn id(n: u8) -> iroh::EndpointId {
         iroh::SecretKey::from_bytes(&[n; 32]).public()
@@ -708,5 +722,19 @@ mod tests {
                 .ask_owner
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_confirmed_switch_keeps_what_changed_meanwhile() {
+        // Asked about passwords while auto was on; auto was switched off and
+        // the owner answered "someone else's" before Continue.
+        let mut cur = dev(2, "Tablet", true, Owner::Others);
+        cur.auto = false;
+        let t = merged_trust(&cur, None, Some(true));
+        assert_eq!(t.owner, Owner::Others);
+        assert!(!t.auto, "auto is not switched back on by a stale snapshot");
+        assert!(t.passwords);
+        let t = merged_trust(&cur, Some(true), None);
+        assert!(t.auto && !t.passwords);
     }
 }

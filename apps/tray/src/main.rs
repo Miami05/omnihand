@@ -32,7 +32,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use core_app::config::{self, DeviceTrust, Owner};
+use core_app::config::{self, Owner};
 use core_app::engine::{self, DeviceState, EngineHandle, Options, SHORT_PAUSE, Status};
 use core_app::pair::JoinTarget;
 use lifecycle::{Lifecycle, Started};
@@ -40,7 +40,7 @@ use serde::Serialize;
 use status::{
     CONFIRM_TEXT, CONFIRM_TITLE, HELD_PAUSED_TEXT, NOTICE_GAP, RateLimit, SEND_HELD_LABEL,
     SKIPPED_TEXT, SUSPECT_NOTICE_GAP, StatusDto, exclude_label, exclude_offer, held_back_holds,
-    held_back_text, held_text, menu_text, notices, passwords_line, pause_label,
+    held_back_text, held_text, menu_text, merged_trust, notices, passwords_line, pause_label,
     shortcut_taken_text, state_label, tooltip,
 };
 use tauri::image::Image;
@@ -98,6 +98,8 @@ struct AppState {
     pause_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     /// The "turn passwords on?" question is on screen (never two at once).
     asking: Mutex<bool>,
+    /// Devices with a "will receive your passwords. Continue?" question open.
+    trust_asking: Mutex<Vec<iroh::EndpointId>>,
     /// Why the shortcut for "Pause 60 s" is not working (shown in the window).
     shortcut_note: Mutex<Option<String>>,
 }
@@ -122,6 +124,7 @@ impl AppState {
             suspect_notices: Mutex::new(RateLimit::new(SUSPECT_NOTICE_GAP)),
             pause_item: Mutex::new(None),
             asking: Mutex::new(false),
+            trust_asking: Mutex::new(Vec::new()),
             shortcut_note: Mutex::new(None),
         }
     }
@@ -859,34 +862,55 @@ fn send_to(app: AppHandle, id: String) -> Result<(), String> {
     send_to_device(&app, &id)
 }
 
-/// The window's two switches for a device. Turning passwords on for a device
-/// that is not "my device" asks first; off never asks.
-#[tauri::command]
-fn set_trust(app: AppHandle, id: String, auto: bool, passwords: bool) -> Result<(), String> {
+/// Saves the one switch the user toggled (`auto` and/or `passwords`: `Some`),
+/// on top of the device's trust as it is NOW (the owner or the other switch
+/// may have changed while a question was open). Blocking: run it on a
+/// blocking thread.
+fn apply_trust(
+    app: &AppHandle,
+    key: iroh::EndpointId,
+    auto: Option<bool>,
+    passwords: Option<bool>,
+) {
     let state = app.state::<AppState>();
-    let h = state.handle()?;
+    if let Ok(h) = state.handle() {
+        let r = match h.status().devices.into_iter().find(|d| d.id == key) {
+            Some(cur) => h.set_trust(key, merged_trust(&cur, auto, passwords)),
+            None => Err(anyhow::anyhow!("unknown device")),
+        };
+        if let Err(e) = r {
+            eprintln!("{e:#}");
+            *lock(&state.save_error) = Some(format!("{e:#}"));
+        }
+    }
+    refresh(app);
+}
+
+/// The window's two switches for a device. Turning passwords on for a device
+/// that is not "my device" asks first (one question per device at a time);
+/// off never asks. The file work runs on a blocking thread.
+#[tauri::command]
+async fn set_trust(app: AppHandle, id: String, auto: bool, passwords: bool) -> Result<(), String> {
+    let state = app.state::<AppState>();
     let key = parse_id(&id)?;
-    let dev = h
+    let dev = state
+        .handle()?
         .status()
         .devices
         .into_iter()
         .find(|d| d.id == key)
         .ok_or_else(|| "unknown device".to_owned())?;
-    let trust = DeviceTrust {
-        owner: dev.owner,
-        auto,
-        passwords,
-    };
-    let apply = move |app: &AppHandle| {
-        if let Ok(h) = app.state::<AppState>().handle()
-            && let Err(e) = h.set_trust(key, trust)
+    // Only what the user changed is written.
+    let auto_change = (auto != dev.auto).then_some(auto);
+    let pw_change = (passwords != dev.passwords_allowed).then_some(passwords);
+    if pw_change == Some(true) && dev.owner != Owner::Mine {
         {
-            eprintln!("{e:#}");
-            *lock(&app.state::<AppState>().save_error) = Some(format!("{e:#}"));
+            let mut asking = lock(&state.trust_asking);
+            if asking.contains(&key) {
+                return Ok(()); // the question is open already
+            }
+            asking.push(key);
         }
-        refresh(app);
-    };
-    if passwords && !dev.passwords_allowed && dev.owner != Owner::Mine {
         // Until confirmed, the window keeps showing the switch off.
         refresh(&app);
         app.dialog()
@@ -903,27 +927,33 @@ fn set_trust(app: AppHandle, id: String, auto: bool, passwords: bool) -> Result<
             .show({
                 let app = app.clone();
                 move |yes| {
+                    lock(&app.state::<AppState>().trust_asking).retain(|k| *k != key);
                     if yes {
-                        apply(&app);
+                        tauri::async_runtime::spawn_blocking(move || {
+                            apply_trust(&app, key, auto_change, pw_change);
+                        });
                     } else {
                         refresh(&app);
                     }
                 }
             });
-    } else {
-        apply(&app);
+        return Ok(());
     }
-    Ok(())
+    let a = app.clone();
+    tauri::async_runtime::spawn_blocking(move || apply_trust(&a, key, auto_change, pw_change))
+        .await
+        .map_err(|e| format!("{e}"))
 }
 
-/// The answer to "Is <name> your device or someone else's?".
+/// The answer to "Is <name> your device or someone else's?" (file work on a
+/// blocking thread).
 #[tauri::command]
-fn answer_owner(app: AppHandle, id: String, mine: bool) -> Result<(), String> {
+async fn answer_owner(app: AppHandle, id: String, mine: bool) -> Result<(), String> {
     let key = parse_id(&id)?;
-    let r = app
-        .state::<AppState>()
-        .handle()?
-        .answer_owner(key, mine)
+    let h = app.state::<AppState>().handle()?;
+    let r = tauri::async_runtime::spawn_blocking(move || h.answer_owner(key, mine))
+        .await
+        .map_err(|e| format!("{e}"))?
         .map_err(|e| format!("{e:#}"));
     refresh(&app);
     r

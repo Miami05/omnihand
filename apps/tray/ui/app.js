@@ -39,6 +39,10 @@ let forgetAsk = null;
 // After "My device": { id, name, others } while "Also connect ... with your
 // other devices" is open.
 let introAsk = null;
+// Devices with a command under way (forget everywhere / introduce can take up
+// to ~35 s, switches wait for the engine): their buttons stay disabled, so a
+// second click cannot start a second or contradicting command.
+const busy = new Set();
 // The newest status shown (the questions read the device names from it).
 let lastStatus = null;
 
@@ -165,20 +169,26 @@ function button(text, onClick, className) {
   return b;
 }
 
-function switchRow(label, checked, disabled, onChange) {
+function switchRow(label, checked, disabled, key, onChange) {
   const row = document.createElement("label");
   row.className = "switch small";
   const box = document.createElement("input");
   box.type = "checkbox";
   box.checked = !!checked;
-  box.disabled = !!disabled;
+  box.disabled = !!disabled || busy.has(key);
   box.addEventListener("change", async () => {
     // Shown as the engine has it until its status event says otherwise.
     box.checked = !box.checked;
+    if (busy.has(key)) return;
+    busy.add(key);
+    box.disabled = true;
     try {
       await onChange(!box.checked);
     } catch (e) {
       say(String(e), true);
+    } finally {
+      busy.delete(key);
+      if (lastStatus) render(lastStatus);
     }
   });
   const text = document.createElement("span");
@@ -213,12 +223,16 @@ function deviceItem(d) {
       forgetAsk = null;
       render(lastStatus);
     }, "link");
+    for (const b of [yes, no, cancel]) b.disabled = busy.has(d.id);
     q.append(text, yes, no, cancel);
     li.append(q);
     setTimeout(() => yes.focus(), 0);
     return li;
   }
   li.append(button("Forget", async () => {
+    // Nobody else to tell: no question, a plain forget.
+    const others = lastStatus.devices.some((x) => x.owner === "mine" && x.id !== d.id && x.paired);
+    if (!others) return doForget(d.id, false);
     forgetAsk = d.id;
     render(lastStatus);
   }));
@@ -226,9 +240,9 @@ function deviceItem(d) {
   switches.className = "switches";
   const unasked = d.owner === "unasked";
   switches.append(
-    switchRow("Receives my copies automatically", d.auto, unasked, (on) =>
+    switchRow("Receives my copies automatically", d.auto, unasked, `sw:${d.id}`, (on) =>
       invoke("set_trust", { id: d.id, auto: on, passwords: d.passwords_allowed })),
-    switchRow("Also receives my passwords", d.passwords_allowed, unasked, (on) =>
+    switchRow("Also receives my passwords", d.passwords_allowed, unasked, `sw:${d.id}`, (on) =>
       invoke("set_trust", { id: d.id, auto: d.auto, passwords: on })),
   );
   li.append(switches);
@@ -236,18 +250,24 @@ function deviceItem(d) {
 }
 
 async function doForget(id, everywhere) {
-  forgetAsk = null;
+  if (busy.has(id)) return;
+  busy.add(id);
+  if (lastStatus) render(lastStatus); // the question stays, buttons off
   say(everywhere ? "Removing the device everywhere..." : "");
   try {
     await invoke("forget", { id, everywhere });
     say("");
   } catch (e) {
     say(String(e), true);
+  } finally {
+    busy.delete(id);
+    forgetAsk = null;
+    if (lastStatus) render(lastStatus);
   }
-  if (lastStatus) render(lastStatus);
 }
 
-function question(text, buttons) {
+function question(text, buttons, off) {
+  for (const b of buttons) b.disabled = !!off;
   const box = document.createElement("div");
   box.className = "ask";
   const p = document.createElement("p");
@@ -285,18 +305,24 @@ function renderQuestions(s) {
       `Also connect ${ask.name} with your other devices: ${ask.others.join(", ")}?`,
       [
         button("Connect", async () => {
-          introAsk = null;
+          if (busy.has(ask.id)) return;
+          busy.add(ask.id);
+          if (lastStatus) render(lastStatus); // buttons off
           say("Connecting the devices...");
           try {
             await invoke("introduce", { id: ask.id });
             say("");
           } catch (e) {
             say(String(e), true);
+          } finally {
+            busy.delete(ask.id);
+            introAsk = null;
+            if (lastStatus) render(lastStatus);
           }
-          if (lastStatus) render(lastStatus);
         }, "primary"),
         button("Not now", async () => done()),
       ],
+      busy.has(ask.id),
     ));
   }
   area.hidden = !area.children || area.children.length === 0;
