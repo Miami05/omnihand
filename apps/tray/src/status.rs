@@ -314,6 +314,7 @@ pub fn menu_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core_app::config::Owner;
     use core_app::engine::DeviceStatus;
 
     fn id(n: u8) -> iroh::EndpointId {
@@ -336,6 +337,10 @@ mod tests {
             name: "Mac".into(),
             state: DeviceState::NotNearby,
             peer_passwords: None,
+            connected: false,
+            owner: Owner::Mine,
+            auto: true,
+            passwords_allowed: true,
         });
         assert_eq!(headline(&s, None), "Waiting for your devices");
         s.connected = Some("Mac".into());
@@ -356,12 +361,20 @@ mod tests {
                 name: "Mac".into(),
                 state: DeviceState::Connected,
                 peer_passwords: Some(false),
+                connected: true,
+                owner: Owner::Mine,
+                auto: true,
+                passwords_allowed: true,
             },
             DeviceStatus {
                 id: id(2),
                 name: "device 1a2b3c".into(),
                 state: DeviceState::NearbyUnpaired,
                 peer_passwords: None,
+                connected: false,
+                owner: Owner::Unasked,
+                auto: false,
+                passwords_allowed: false,
             },
         ];
         s.pairing = PairingState::Paired("Mac".into());

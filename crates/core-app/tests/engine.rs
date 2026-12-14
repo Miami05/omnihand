@@ -21,6 +21,8 @@ struct TestClip {
     secret: Arc<Mutex<Option<String>>>,
     /// The app the current copy "was made in".
     app: Arc<Mutex<Option<String>>>,
+    /// Every text the engine wrote (received from a peer), in order.
+    writes: Arc<Mutex<Vec<String>>>,
 }
 
 impl Clipboard for TestClip {
@@ -28,6 +30,7 @@ impl Clipboard for TestClip {
         self.mem.get_text()
     }
     fn set_text(&mut self, text: &str) -> anyhow::Result<()> {
+        self.writes.lock().unwrap().push(text.to_owned());
         self.mem.set_sensitive(false);
         self.mem.set_text(text)
     }
@@ -44,6 +47,7 @@ impl Clipboard for TestClip {
         self.app.lock().unwrap().clone()
     }
     fn set_secret(&mut self, text: &str) -> anyhow::Result<()> {
+        self.writes.lock().unwrap().push(text.to_owned());
         self.mem.set_secret(text)?;
         *self.secret.lock().unwrap() = Some(text.to_owned());
         Ok(())
@@ -77,9 +81,23 @@ impl TestClip {
         self.mem.clone().set_text(text).unwrap();
         self.mem.set_sensitive(true);
     }
+    /// How often the engine wrote `text` here.
+    fn writes_of(&self, text: &str) -> usize {
+        self.writes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| *t == text)
+            .count()
+    }
+    /// Everything the engine wrote here.
+    fn all_writes(&self) -> usize {
+        self.writes.lock().unwrap().len()
+    }
 }
 
 struct Dev {
+    name: String,
     dir: PathBuf,
     handle: EngineHandle,
     status: watch::Receiver<Status>,
@@ -113,8 +131,10 @@ fn options(name: &str) -> Options {
 fn start_dev(dir: PathBuf, opts: Options, clip: TestClip) -> anyhow::Result<Dev> {
     let id = config::device_key(&dir)?.public();
     let c = clip.clone();
+    let name = opts.name.clone();
     let (handle, status) = engine::start_with(dir.clone(), opts, move || Ok(c))?;
     Ok(Dev {
+        name,
         dir,
         handle,
         status,
@@ -169,10 +189,42 @@ async fn pair(host: &Dev, joiner: &Dev) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `s` shows `id` as connected (syncing right now).
+fn shows(s: &Status, id: EndpointId) -> bool {
+    s.devices.iter().any(|d| d.id == id && d.connected)
+}
+
 async fn connected(a: &mut Dev, b: &mut Dev) -> bool {
     let (ida, idb) = (a.id, b.id);
-    wait_status(a, 30, |s| s.connected_id == Some(idb)).await
-        && wait_status(b, 30, |s| s.connected_id == Some(ida)).await
+    wait_status(a, 30, |s| shows(s, idb)).await && wait_status(b, 30, |s| shows(s, ida)).await
+}
+
+/// Pairs `a` and `b` by writing both paired lists and trust lines directly (no
+/// pairing run), after telling each where the other is.
+async fn write_pairing(a: &Dev, b: &Dev) -> anyhow::Result<()> {
+    a.handle.add_addr(b.handle.endpoint_addr().await?);
+    b.handle.add_addr(a.handle.endpoint_addr().await?);
+    for (me, other) in [(a, b), (b, a)] {
+        config::Trust::update(&me.dir, |t| {
+            t.set(other.id, config::DeviceTrust::mine());
+            ((), true)
+        })?;
+        config::Paired::update(&me.dir, |l| {
+            l.add(other.id, &other.name);
+            ((), true)
+        })?;
+    }
+    Ok(())
+}
+
+/// Every device pairs with every other.
+async fn write_mesh(devs: &[Dev]) -> anyhow::Result<()> {
+    for i in 0..devs.len() {
+        for j in i + 1..devs.len() {
+            write_pairing(&devs[i], &devs[j]).await?;
+        }
+    }
+    Ok(())
 }
 
 fn stop(devs: &[&Dev]) {
@@ -340,7 +392,7 @@ async fn pairing_works_while_a_session_runs() -> anyhow::Result<()> {
     assert!(config::Paired::load(&a.dir)?.contains(&c.id));
     assert!(config::Paired::load(&c.dir)?.contains(&a.id));
     // The A-B session was not disturbed.
-    assert_eq!(a.handle.status().connected_id, Some(b.id));
+    assert!(shows(&a.handle.status(), b.id));
     b.clip.copy("still-syncing");
     assert!(wait_clip(&a.clip, "still-syncing").await);
     stop(&[&a, &b, &c]);
@@ -440,8 +492,10 @@ async fn every_wrong_code_counts_and_stalls_do_not() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 2g: a device paired while another one syncs connects too (it used to be
+/// told "busy" until the first one left).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_busy_device_does_not_look_connected_to_a_second_one() -> anyhow::Result<()> {
+async fn a_third_device_connects_too() -> anyhow::Result<()> {
     // Roles by key, so that C is the one that dials A (smaller key dials).
     let mut dirs: Vec<(EndpointId, PathBuf)> = ["busy-1", "busy-2", "busy-3"]
         .iter()
@@ -459,17 +513,29 @@ async fn a_busy_device_does_not_look_connected_to_a_second_one() -> anyhow::Resu
     pair(&a, &b).await?;
     assert!(connected(&mut a, &mut b).await);
     pair(&a, &c).await?;
-    // C keeps dialling A, which is busy with B: C must never show "connected".
-    let aid = a.id;
-    let seen = wait_status(&mut c, 8, |s| s.connected_id == Some(aid)).await;
-    assert!(!seen, "C must not look connected to a device busy with B");
-    assert_eq!(a.handle.status().connected_id, Some(b.id));
-    // Once B goes away, C gets its turn.
-    b.handle.shutdown(Duration::from_secs(10))?;
     assert!(
-        wait_status(&mut c, 30, |s| s.connected_id == Some(aid)).await,
-        "C connects once A is free"
+        connected(&mut a, &mut c).await,
+        "C connects while A syncs with B"
     );
+    assert!(wait_status(&mut a, 10, |s| s.connected_count == 2).await);
+    let s = a.handle.status();
+    assert!(shows(&s, b.id) && shows(&s, c.id));
+    // Two connected: the single-device fields say nobody in particular.
+    assert_eq!(s.connected_id, None);
+    assert_eq!(s.connected, None);
+    // C has only A: its single-device fields name it.
+    let aid = a.id;
+    assert!(
+        wait_status(&mut c, 10, |s| s.connected_count == 1
+            && s.connected_id == Some(aid)
+            && s.connected.as_deref() == Some("busy-a"))
+        .await
+    );
+    c.clip.copy("from-c");
+    assert!(wait_clip(&a.clip, "from-c").await);
+    a.clip.copy("from-a");
+    assert!(wait_clip(&b.clip, "from-a").await);
+    assert!(wait_clip(&c.clip, "from-a").await);
     stop(&[&a, &b, &c]);
     Ok(())
 }
@@ -1226,10 +1292,10 @@ async fn a_restarted_device_is_taken_back_at_once() -> anyhow::Result<()> {
 }
 
 /// The take-over is only for the session's own device: another paired device
-/// that connects during a session is turned away ("busy"), and the running
+/// that connects during a session gets a session of its own, and the running
 /// session is not interrupted by it.
 #[tokio::test(flavor = "multi_thread")]
-async fn another_paired_device_gets_busy_during_a_session() -> anyhow::Result<()> {
+async fn a_third_device_joins_without_disturbing_the_first() -> anyhow::Result<()> {
     // Roles by key, so that C dials A (smaller key dials) while A syncs with B.
     let mut dirs: Vec<(EndpointId, PathBuf)> = ["other-1", "other-2", "other-3"]
         .iter()
@@ -1247,35 +1313,268 @@ async fn another_paired_device_gets_busy_during_a_session() -> anyhow::Result<()
     pair(&a, &b).await?;
     assert!(connected(&mut a, &mut b).await);
     let bid = b.id;
-    // Records any moment A was not with B (another peer, or no peer at all).
+    // Records any moment A did not show B connected.
     let left_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let watcher = {
         let mut rx = a.handle.subscribe();
         let left_b = left_b.clone();
         tokio::spawn(async move {
             while rx.changed().await.is_ok() {
-                if rx.borrow_and_update().connected_id != Some(bid) {
+                if !shows(&rx.borrow_and_update(), bid) {
                     left_b.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
             }
         })
     };
     pair(&a, &c).await?;
-    // C keeps dialling for a while; A must stay with B the whole time.
-    let aid = a.id;
     assert!(
-        !wait_status(&mut c, 8, |s| s.connected_id == Some(aid)).await,
-        "another device must not take over A's session"
+        connected(&mut a, &mut c).await,
+        "C gets a session of its own"
     );
+    // Some time with both sessions running.
+    tokio::time::sleep(Duration::from_secs(3)).await;
     watcher.abort();
     assert!(
         !left_b.load(std::sync::atomic::Ordering::SeqCst),
         "A's session with B was interrupted"
     );
-    assert_eq!(a.handle.status().connected_id, Some(bid));
+    assert_eq!(a.handle.status().connected_count, 2);
     // The session with B still works.
     b.clip.copy("still with B");
     assert!(wait_clip(&a.clip, "still with B").await);
     stop(&[&a, &b, &c]);
+    Ok(())
+}
+
+/// 2g: three devices, each copies once; every copy reaches the two others
+/// exactly once (a received copy is never passed on).
+#[tokio::test(flavor = "multi_thread")]
+async fn three_devices_sync_all_ways() -> anyhow::Result<()> {
+    let mut devs = vec![dev("three-a")?, dev("three-b")?, dev("three-c")?];
+    write_mesh(&devs).await?;
+    for d in devs.iter_mut() {
+        assert!(
+            wait_status(d, 30, |s| s.connected_count == 2).await,
+            "{} sees both others",
+            d.name
+        );
+    }
+    for i in 0..3 {
+        let text = format!("from-{}", devs[i].name);
+        devs[i].clip.copy(&text);
+        for (j, d) in devs.iter().enumerate() {
+            if j != i {
+                assert!(wait_clip(&d.clip, &text).await, "{text} reaches {}", d.name);
+            }
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for i in 0..3 {
+        let text = format!("from-{}", devs[i].name);
+        for (j, d) in devs.iter().enumerate() {
+            let want = usize::from(j != i);
+            assert_eq!(d.clip.writes_of(&text), want, "{text} on {}", d.name);
+        }
+    }
+    for d in devs.iter_mut() {
+        assert!(wait_status(d, 5, |s| s.connected_count == 2).await);
+    }
+    stop(&devs.iter().collect::<Vec<_>>());
+    Ok(())
+}
+
+/// 2g: one device going away (and coming back) does not stop the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_going_offline_does_not_stop_the_others() -> anyhow::Result<()> {
+    let mut devs = vec![
+        dev("offline-a")?,
+        dev("offline-b")?,
+        dev("offline-c")?,
+        dev("offline-d")?,
+    ];
+    write_mesh(&devs).await?;
+    for d in devs.iter_mut() {
+        assert!(wait_status(d, 30, |s| s.connected_count == 3).await);
+    }
+    let d = devs.pop().unwrap();
+    d.handle.shutdown(Duration::from_secs(10))?;
+    let did = d.id;
+    for x in devs.iter_mut() {
+        assert!(
+            wait_status(x, 15, |s| s.connected_count == 2 && !shows(s, did)).await,
+            "{} notices D is gone",
+            x.name
+        );
+    }
+    devs[0].clip.copy("without-d");
+    assert!(wait_clip(&devs[1].clip, "without-d").await);
+    assert!(wait_clip(&devs[2].clip, "without-d").await);
+    // D comes back from its folder (new address: tell everyone again).
+    let mut d2 = start_dev(d.dir.clone(), options("offline-d"), TestClip::default())?;
+    for x in &devs {
+        x.handle.add_addr(d2.handle.endpoint_addr().await?);
+        d2.handle.add_addr(x.handle.endpoint_addr().await?);
+    }
+    assert!(wait_status(&mut d2, 30, |s| s.connected_count == 3).await);
+    for x in devs.iter_mut() {
+        assert!(wait_status(x, 30, |s| s.connected_count == 3).await);
+    }
+    devs[0].clip.copy("with-d-again");
+    assert!(wait_clip(&d2.clip, "with-d-again").await);
+    let mut all: Vec<&Dev> = devs.iter().collect();
+    all.push(&d2);
+    stop(&all);
+    Ok(())
+}
+
+/// Review focus 2: two devices copy at the same moment. Each ends with one of
+/// the two texts, and nothing echoes back and forth.
+#[tokio::test(flavor = "multi_thread")]
+async fn simultaneous_copies_settle_without_echo() -> anyhow::Result<()> {
+    let mut devs = vec![dev("simul-a")?, dev("simul-b")?, dev("simul-c")?];
+    write_mesh(&devs).await?;
+    for d in devs.iter_mut() {
+        assert!(wait_status(d, 30, |s| s.connected_count == 2).await);
+    }
+    devs[0].clip.copy("same-poll-a");
+    devs[1].clip.copy("same-poll-b");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for d in &devs {
+        let now = d.clip.text();
+        assert!(
+            matches!(now.as_deref(), Some("same-poll-a" | "same-poll-b")),
+            "{} holds {now:?}",
+            d.name
+        );
+    }
+    let total: usize = devs.iter().map(|d| d.clip.all_writes()).sum();
+    assert!(total <= 4, "{total} deliveries: something echoed");
+    stop(&devs.iter().collect::<Vec<_>>());
+    Ok(())
+}
+
+/// 2g: ten devices, all paired with each other, all connect, and one copy
+/// reaches the nine others.
+#[tokio::test(flavor = "multi_thread")]
+async fn ten_devices_all_connect_and_one_copy_reaches_all() -> anyhow::Result<()> {
+    let started = std::time::Instant::now();
+    let mut devs = Vec::new();
+    for i in 0..10 {
+        devs.push(dev(&format!("ten-{i}"))?);
+    }
+    write_mesh(&devs).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    for d in devs.iter_mut() {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            wait_status(d, left.as_secs().max(1), |s| s.connected_count == 9).await,
+            "{} sees all nine others within 30 s (has {})",
+            d.name,
+            d.status.borrow().connected_count
+        );
+    }
+    let all_connected = started.elapsed();
+    let sent = std::time::Instant::now();
+    devs[0].clip.copy("to-all-nine");
+    for d in &devs[1..] {
+        let mut got = false;
+        while sent.elapsed() < Duration::from_secs(5) {
+            if d.clip.text().as_deref() == Some("to-all-nine") {
+                got = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(got, "{} got the copy within 5 s", d.name);
+    }
+    eprintln!(
+        "ten devices: all connected after {all_connected:?}, copy reached all in {:?}",
+        sent.elapsed()
+    );
+    stop(&devs.iter().collect::<Vec<_>>());
+    Ok(())
+}
+
+/// 3 (mixed versions): a v0.2.0 device busy with another one lets the
+/// connection in, then turns it away with "busy". It is never shown connected,
+/// is tried again later, and the others keep syncing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_device_that_says_busy_is_not_shown_connected() -> anyhow::Result<()> {
+    // Roles by key: A has the smaller key, so A dials the old device C.
+    let mut dirs: Vec<(EndpointId, PathBuf)> = ["old-1", "old-2"]
+        .iter()
+        .map(|n| {
+            let d = fresh_dir(n);
+            (config::device_key(&d).unwrap().public(), d)
+        })
+        .collect();
+    dirs.sort_by(|x, y| x.0.as_bytes().cmp(y.0.as_bytes()));
+    let mut a = start_dev(dirs[0].1.clone(), options("old-a"), TestClip::default())?;
+    let mut b = dev("old-b")?;
+    // The old device: accepts the clip protocol, then says "busy".
+    let c =
+        Arc::new(core_net::Node::bind_with(Some(config::device_key(&dirs[1].1)?), false).await?);
+    let cid = c.endpoint_id();
+    assert!(a.id.as_bytes() < cid.as_bytes());
+    let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let old = {
+        let (c, tries) = (c.clone(), tries.clone());
+        tokio::spawn(async move {
+            while let Some(pending) = c.accept().await {
+                if let Ok(conn) = pending.accept().await {
+                    if conn.alpn() == core_net::CLIP_ALPN {
+                        tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    conn.turn_away("busy");
+                }
+            }
+        })
+    };
+    // Records any moment A showed C connected.
+    let showed_c = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watcher = {
+        let mut rx = a.handle.subscribe();
+        let showed_c = showed_c.clone();
+        tokio::spawn(async move {
+            while rx.changed().await.is_ok() {
+                let s = rx.borrow_and_update();
+                if shows(&s, cid) || s.connected_id == Some(cid) {
+                    showed_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        })
+    };
+    write_pairing(&a, &b).await?;
+    a.handle.add_addr(c.addr());
+    config::Trust::update(&a.dir, |t| {
+        t.set(cid, config::DeviceTrust::mine());
+        ((), true)
+    })?;
+    config::Paired::update(&a.dir, |l| {
+        l.add(cid, "old-c");
+        ((), true)
+    })?;
+    assert!(connected(&mut a, &mut b).await);
+    // Long enough for the first try and a retry after the back-off.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(
+        tries.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "A dials the old device and tries again"
+    );
+    assert!(
+        !showed_c.load(std::sync::atomic::Ordering::SeqCst),
+        "never shown connected"
+    );
+    let s = a.handle.status();
+    assert_eq!(s.connected_count, 1);
+    assert_eq!(s.connected_id, Some(b.id));
+    b.clip.copy("b-still-syncs");
+    assert!(wait_clip(&a.clip, "b-still-syncs").await);
+    a.clip.copy("a-still-syncs");
+    assert!(wait_clip(&b.clip, "a-still-syncs").await);
+    watcher.abort();
+    old.abort();
+    c.close().await;
+    stop(&[&a, &b]);
     Ok(())
 }

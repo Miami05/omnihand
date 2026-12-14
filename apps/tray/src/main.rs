@@ -446,7 +446,7 @@ fn draw(app: &AppHandle) {
     let (s, dto) = state.view();
     let s = &s;
     if let Some(tray) = app.tray_by_id(TRAY) {
-        let icon = if s.connected.is_some() { GREEN } else { GREY };
+        let icon = if s.connected_count > 0 { GREEN } else { GREY };
         if let Ok(img) = Image::from_bytes(icon) {
             let _ = tray.set_icon(Some(img));
         }

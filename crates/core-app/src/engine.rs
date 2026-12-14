@@ -1,5 +1,6 @@
-//! The sync engine: keeps the clipboard in sync with paired devices, one at a
-//! time; unknown devices are refused. Pairing runs inside it too, on the same
+//! The sync engine: keeps the clipboard in sync with every paired device at
+//! once (one session per device, all fed by one sync hub); unknown devices are
+//! refused. Pairing runs inside it too, on the same
 //! device key and network endpoint, so sync keeps going while a new device is
 //! paired. Used by the `clipd` CLI and the tray app.
 //!
@@ -7,18 +8,20 @@
 //! own; the returned [`EngineHandle`] drives it (pause, passwords, pairing,
 //! forget, shutdown) and a status watch reports what it is doing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail};
 use core_clip::Clipboard;
-use core_clip::sync::{Control, DEFAULT_POLL, SyncEvent, SyncOptions, run_sync_events};
+use core_clip::hub::{HubEvent, LinkCmd, LinkPolicy, run_hub};
+use core_clip::sync::{Control, DEFAULT_POLL, SyncEvent, SyncOptions};
 use core_crypto::pairing::{is_pin, new_pin};
-use core_net::{Accepted, CLIP_ALPN, ClipRx, ClipTx, Node, PAIR_ALPN, Paired};
+use core_net::{Accepted, CLIP_ALPN, ClipLink, ClipRx, ClipTx, Node, PAIR_ALPN, Paired};
 use iroh::{EndpointAddr, EndpointId};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 
 use crate::clipboard::{IgnoreList, SystemClipboard};
 use crate::pair::{self, JoinTarget};
@@ -27,18 +30,20 @@ use crate::{config, printable};
 /// What the engine is doing right now.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Status {
-    /// Name of the device syncing with us right now, if any.
+    /// Name of the device syncing with us right now, if exactly one does
+    /// (derived from [`Status::devices`]; see [`Status::connected_count`]).
     pub connected: Option<String>,
-    /// Its device key.
+    /// Its device key (exactly one connected only).
     pub connected_id: Option<EndpointId>,
     /// Whether the connected device accepts passwords (its "Also sync
-    /// passwords"), as it announced it live; `None` while nobody is connected.
+    /// passwords"), as it announced it live; `None` unless exactly one device
+    /// is connected (see [`DeviceStatus::peer_passwords`] for each one).
     /// Passwords move only when this and [`Status::passwords`] are both on.
     pub peer_passwords: Option<bool>,
     /// Counts the copied passwords held back because the other device does not
     /// accept passwords (this one has them on). Only grows while the engine runs.
     pub passwords_held_back: u64,
-    /// The device the last password was held back for.
+    /// The last device a password was held back for.
     pub held_back_by: Option<String>,
     /// A paired device that refused us as unknown: it forgot this device, so
     /// the two must pair again. Not dialled for a while (see
@@ -47,6 +52,8 @@ pub struct Status {
     pub refused_by: Option<String>,
     /// Every paired device, then every unpaired omnihand device nearby.
     pub devices: Vec<DeviceStatus>,
+    /// How many devices sync with us right now (each really answered).
+    pub connected_count: usize,
     /// Pause is on: nothing is sent or applied.
     pub paused: bool,
     /// The pause ends by itself at this moment ([`EngineHandle::pause_for`]);
@@ -143,6 +150,14 @@ pub struct DeviceStatus {
     /// Connected only: whether it accepts passwords (see
     /// [`Status::peer_passwords`]).
     pub peer_passwords: Option<bool>,
+    /// Syncing with us right now (the device really answered).
+    pub connected: bool,
+    /// Whose device it is (unpaired devices: `Unasked`).
+    pub owner: config::Owner,
+    /// Receives this device's copies automatically.
+    pub auto: bool,
+    /// May receive passwords from this device (its switch here).
+    pub passwords_allowed: bool,
 }
 
 /// How an engine runs.
@@ -259,6 +274,10 @@ struct Shared {
     opts: Options,
     ctl: watch::Sender<Control>,
     status: watch::Sender<Status>,
+    /// The devices syncing with us right now (each really answered), and what
+    /// each said about passwords. The source of the "connected" parts of the
+    /// status (see [`show_devices`]).
+    live: watch::Sender<Live>,
     /// Bumped whenever the paired list changes (pairing, forget).
     paired_rev: watch::Sender<u64>,
     /// Where every pairing of this engine is stored (one store, so a late
@@ -378,12 +397,14 @@ where
         ..Status::default()
     });
     let (paired_rev, _) = watch::channel(0);
+    let (live, _) = watch::channel(Live::new());
     let store = Arc::new(pair::FileStore::new(&dir));
     let shared = Arc::new(Shared {
         dir,
         opts,
         ctl,
         status,
+        live,
         store,
         paired_rev,
         ignore: ignore.clone(),
@@ -732,7 +753,7 @@ async fn run<C: EngineClipboard, F: FnOnce() -> anyhow::Result<C>>(
         .map(|n| n.watch())
         .unwrap_or_else(|| watch::channel(BTreeSet::new()).1);
 
-    let (clip_in_tx, clip_in) = mpsc::channel(8);
+    let (clip_in_tx, clip_in) = mpsc::channel(CLIP_QUEUE);
     let host_inbox: HostInbox = Arc::new(Mutex::new(None));
     let acceptor = tokio::spawn(accept_loop(
         node.clone(),
@@ -742,14 +763,33 @@ async fn run<C: EngineClipboard, F: FnOnce() -> anyhow::Result<C>>(
     let mut pairing = Pairing::default();
 
     let sync = async {
-        match clip.as_mut() {
-            Some(clip) => serve(&node, shared, clip, clip_in).await,
-            None => std::future::pending().await,
+        let Some(clip) = clip.as_mut() else {
+            return std::future::pending().await;
+        };
+        // One hub for the whole run: it owns the clipboard loop and serves
+        // every session; sessions come and go as its links.
+        let (links, links_rx) = mpsc::channel(LINK_CMDS);
+        let (hub_tx, hub_events) = mpsc::unbounded_channel();
+        let hub_opts = SyncOptions {
+            poll: opts.poll,
+            ..SyncOptions::default()
+        };
+        let hub = run_hub(
+            &mut *clip,
+            hub_opts,
+            shared.ctl.subscribe(),
+            links_rx,
+            Some(hub_tx),
+        );
+        tokio::select! {
+            // Ends only once `serve` let go of the links (it has returned).
+            r = hub => r,
+            r = serve(&node, shared, links, hub_events, clip_in) => r,
         }
     };
     let result = tokio::select! {
         r = sync => r,
-        _ = track_devices(dir, seen, &shared.status), if opts.sync => Ok(()),
+        _ = track_devices(dir, seen, &shared.status, shared.live.subscribe()), if opts.sync => Ok(()),
         _ = commands(&node, shared, cmds, &host_inbox, &mut pairing) => Ok(()),
         _ = watch_online(&node, shared, opts.relay) => Ok(()),
         // Stop (Ctrl+C, Quit, logout, sleep): close connections properly so the
@@ -760,6 +800,7 @@ async fn run<C: EngineClipboard, F: FnOnce() -> anyhow::Result<C>>(
     if let Some(clip) = clip.as_mut() {
         clip.wipe_secret();
     }
+    shared.live.send_replace(Live::new());
     shared.status.send_modify(clear_connected);
     let _ = tokio::time::timeout(Duration::from_secs(1), pairing.cancel()).await;
     acceptor.abort();
@@ -788,6 +829,14 @@ type HostInbox = Arc<Mutex<Option<mpsc::Sender<Accepted>>>>;
 
 /// Handshakes running at once in the accept loop.
 const MAX_HANDSHAKES: usize = 16;
+
+/// Clip connections waiting for the session manager. Several paired devices
+/// may connect at the same moment (all of them at start); only beyond this is
+/// one turned away ("busy": it tries again).
+const CLIP_QUEUE: usize = 64;
+
+/// Commands waiting for the sync hub.
+const LINK_CMDS: usize = 64;
 
 /// Takes every incoming connection, completes the handshakes side by side
 /// (bounded) and hands each to whoever answers its protocol: sync, or the
@@ -950,13 +999,21 @@ async fn commands(
     }
 }
 
-/// Nobody is connected any more.
+/// Sync has stopped: nobody is connected any more.
 fn clear_connected(s: &mut Status) {
-    // A held copy lives in the session, so it goes with it.
+    // A held copy lives in the hub, so it goes with it.
     s.held_suspect = None;
     s.connected = None;
     s.connected_id = None;
     s.peer_passwords = None;
+    s.connected_count = 0;
+    for d in &mut s.devices {
+        if d.connected {
+            d.connected = false;
+            d.peer_passwords = None;
+            d.state = DeviceState::NotNearby;
+        }
+    }
 }
 
 fn set_pairing(s: &mut Status, p: PairingState) -> bool {
@@ -995,32 +1052,40 @@ impl Drop for HostCleanup {
     }
 }
 
+/// The devices syncing with us right now, and what each said about passwords
+/// (`None`: not yet).
+pub type Live = BTreeMap<EndpointId, Option<bool>>;
+
 /// Builds the device list: paired devices first (in pairing order), then
-/// unpaired ones seen nearby.
-///
-/// `peer_passwords` belongs to the `connected` device.
+/// unpaired ones seen nearby. A device in `live` is connected; its entry is
+/// its password answer.
 pub fn device_states(
     paired: &config::Paired,
-    connected: Option<EndpointId>,
-    peer_passwords: Option<bool>,
+    trust: &config::Trust,
+    live: &Live,
     nearby: &BTreeSet<EndpointId>,
 ) -> Vec<DeviceStatus> {
     let mut out: Vec<DeviceStatus> = paired
         .devices
         .iter()
         .map(|d| {
-            let is_connected = connected == Some(d.id);
+            let session = live.get(&d.id);
+            let t = trust.get(&d.id);
             DeviceStatus {
                 id: d.id,
                 name: d.name.clone(),
-                state: if is_connected {
+                state: if session.is_some() {
                     DeviceState::Connected
                 } else if nearby.contains(&d.id) {
                     DeviceState::Nearby
                 } else {
                     DeviceState::NotNearby
                 },
-                peer_passwords: if is_connected { peer_passwords } else { None },
+                peer_passwords: session.copied().flatten(),
+                connected: session.is_some(),
+                owner: t.owner,
+                auto: t.auto,
+                passwords_allowed: t.passwords,
             }
         })
         .collect();
@@ -1033,9 +1098,37 @@ pub fn device_states(
                 name: short_id(id),
                 state: DeviceState::NearbyUnpaired,
                 peer_passwords: None,
+                connected: false,
+                owner: config::Owner::Unasked,
+                auto: false,
+                passwords_allowed: false,
             }),
     );
     out
+}
+
+/// Puts a new device list in the status, with the parts derived from it:
+/// [`Status::connected_count`], and the single-device fields
+/// ([`Status::connected`], [`Status::connected_id`], [`Status::peer_passwords`])
+/// set only when exactly one device is connected. True if anything changed.
+fn show_devices(s: &mut Status, devices: Vec<DeviceStatus>) -> bool {
+    let connected: Vec<&DeviceStatus> = devices.iter().filter(|d| d.connected).collect();
+    let count = connected.len();
+    let (name, id, passwords) = match connected.as_slice() {
+        [one] => (Some(printable(&one.name)), Some(one.id), one.peer_passwords),
+        _ => (None, None, None),
+    };
+    let changed = devices != s.devices
+        || count != s.connected_count
+        || name != s.connected
+        || id != s.connected_id
+        || passwords != s.peer_passwords;
+    s.devices = devices;
+    s.connected_count = count;
+    s.connected = name;
+    s.connected_id = id;
+    s.peer_passwords = passwords;
+    changed
 }
 
 /// "device 1a2b3c" for a device we have no name for.
@@ -1043,29 +1136,31 @@ pub fn short_id(id: &EndpointId) -> String {
     format!("device {}", &id.to_string()[..6])
 }
 
-/// Keeps `status.devices` up to date: on a nearby change, a connect/disconnect,
-/// or every few seconds (paired list changed on disk).
+/// Keeps `status.devices` (and what is derived from it, see [`show_devices`])
+/// up to date: on a nearby change, a connect/disconnect, or every few seconds
+/// (paired list or trust switches changed on disk).
 async fn track_devices(
     dir: &Path,
     mut nearby: watch::Receiver<BTreeSet<EndpointId>>,
     status: &watch::Sender<Status>,
+    mut live: watch::Receiver<Live>,
 ) {
     let mut own = status.subscribe();
     // False once discovery stopped (or never started): refresh on the timer only.
     let mut discovery = nearby.has_changed().is_ok();
     loop {
         if let Ok(paired) = config::Paired::load(dir) {
+            // Display only: an unreadable trust file shows the defaults.
+            let trust = config::Trust::load(dir).unwrap_or_default();
             let seen = nearby.borrow_and_update().clone();
-            status.send_if_modified(|s| {
-                let devices = device_states(&paired, s.connected_id, s.peer_passwords, &seen);
-                let changed = devices != s.devices;
-                s.devices = devices;
-                changed
-            });
+            let now = live.borrow_and_update().clone();
+            status
+                .send_if_modified(|s| show_devices(s, device_states(&paired, &trust, &now, &seen)));
         }
         own.borrow_and_update();
         tokio::select! {
             r = nearby.changed(), if discovery => discovery = r.is_ok(),
+            _ = live.changed() => {}
             _ = own.changed() => {}
             _ = tokio::time::sleep(Duration::from_secs(3)) => {}
         }
@@ -1078,12 +1173,6 @@ const REDIAL: Duration = Duration::from_secs(5);
 /// How long a paired device that refused us as unknown ("pair again") is not
 /// dialled. A new pairing or a forget ends the wait at once.
 pub const REFUSED_BACKOFF: Duration = Duration::from_secs(60);
-
-/// Trusted for sync: paired, and not a pairing still waiting for the other
-/// side's confirmation.
-fn trusted(paired: &config::Paired, id: &EndpointId) -> bool {
-    paired.trusts(id)
-}
 
 /// Paired devices that refused us as unknown: how often in a row, and until
 /// when they are not dialled.
@@ -1110,11 +1199,6 @@ impl Refused {
         self.0.get(id).is_none_or(|(until, _)| *until <= now)
     }
 
-    /// When the next wait that is still running ends, if any.
-    fn next_end(&self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
-        self.0.values().map(|(u, _)| *u).filter(|u| *u > now).min()
-    }
-
     /// A real session with `id`: its refusals are over.
     fn answered(&mut self, id: &EndpointId) {
         self.0.remove(id);
@@ -1125,274 +1209,347 @@ impl Refused {
     }
 }
 
-async fn serve<C: EngineClipboard>(
-    node: &Node,
+/// How often the session manager re-reads the paired list: ends the sessions
+/// of devices no longer trusted (forgotten, or a pairing of them in flight)
+/// and dials the devices that are due.
+const ROUND: Duration = Duration::from_secs(1);
+
+/// Pause before dialling a device again after its session ended.
+const AFTER_SESSION: Duration = Duration::from_secs(1);
+
+/// How often the sessions are looked at: whether the peer answered yet, and
+/// its password setting (cheap atomic reads).
+const PEER_LOOK: Duration = Duration::from_millis(50);
+
+/// One session with a paired device; its link lives in the hub.
+struct Session {
+    /// Its paired name (printable).
+    name: String,
+    /// To learn whether it answered, what it says about passwords, and
+    /// whether it refused us.
+    link: ClipLink,
+    /// It answered: shown as connected.
+    answered: bool,
+}
+
+/// A connection being opened, outside the manager loop.
+enum Opening {
+    /// A dial of a paired device.
+    Dialed(EndpointId, anyhow::Result<(ClipTx, ClipRx)>),
+    /// An incoming connection, after its greeting.
+    Accepted(anyhow::Result<(ClipTx, ClipRx)>),
+}
+
+/// The session manager: one session per paired device, each a link of the
+/// hub. Of two devices the one with the smaller key dials (every due device in
+/// parallel), the other waits. A new connection from a device replaces that
+/// device's own session only (it restarted and its old connection is dead).
+/// "Connected" means the device really answered: a v0.2.0 device busy with
+/// another one lets the connection in, then turns it away without answering;
+/// it is tried again later and never shown connected.
+async fn serve(
+    node: &Arc<Node>,
     shared: &Shared,
-    clip: &mut C,
+    links: mpsc::Sender<LinkCmd>,
+    mut hub: mpsc::UnboundedReceiver<HubEvent>,
     mut incoming: mpsc::Receiver<Accepted>,
 ) -> anyhow::Result<()> {
-    let dir = &shared.dir;
-    let status = &shared.status;
-    let opts = SyncOptions {
-        poll: shared.opts.poll,
-        ..SyncOptions::default()
+    let mut m = Manager {
+        shared,
+        links,
+        me: node.endpoint_id(),
+        sessions: HashMap::new(),
+        dialing: HashSet::new(),
+        not_before: HashMap::new(),
+        refused: Refused::default(),
+        paired: config::Paired::load(&shared.dir)?,
     };
     let mut paired_rev = shared.paired_rev.subscribe();
-    let mut seen_rev = *paired_rev.borrow();
-    let me = node.endpoint_id();
-    let mut round = 0usize;
-    let mut refused = Refused::default();
-    // A paired device that connected again during its own session: taken
-    // first in the next round, before dialling or waiting.
-    let mut comeback: Option<Accepted> = None;
-    'rounds: loop {
-        // Re-read the list every time: a device removed with  clipd forget  (or
-        // newly paired) counts at once, without restarting sync.
-        let rev = *paired_rev.borrow_and_update();
-        if rev != seen_rev {
-            // Paired again or forgotten: a refusal from before no longer holds.
-            seen_rev = rev;
-            refused.clear();
-            status.send_if_modified(|s| s.refused_by.take().is_some());
+    let mut seen_rev = *paired_rev.borrow_and_update();
+    let mut opening: JoinSet<Opening> = JoinSet::new();
+    let mut round = tokio::time::interval(ROUND);
+    round.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut look = tokio::time::interval(PEER_LOOK);
+    look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = round.tick() => {
+                let rev = *paired_rev.borrow_and_update();
+                if rev != seen_rev {
+                    // Paired again or forgotten: a refusal from before no longer holds.
+                    seen_rev = rev;
+                    m.refused.clear();
+                    shared.status.send_if_modified(|s| s.refused_by.take().is_some());
+                }
+                m.round(node, &mut opening).await?;
+            }
+            // Paired list changed (a new device to dial): a round at once.
+            _ = paired_rev.changed() => round.reset_immediately(),
+            _ = look.tick() => m.look(),
+            conn = incoming.recv() => {
+                let Some(conn) = conn else { return Ok(()) };
+                // The greeting may take a while: not in this loop.
+                let dir = shared.dir.clone();
+                opening.spawn(async move {
+                    Opening::Accepted(match config::Paired::load(&dir) {
+                        Ok(fresh) => conn.clip_channel_from(|id| fresh.trusts(id)).await,
+                        Err(e) => Err(e),
+                    })
+                });
+            }
+            Some(done) = opening.join_next(), if !opening.is_empty() => {
+                let Ok(done) = done else { continue };
+                match done {
+                    Opening::Dialed(id, r) => {
+                        m.dialing.remove(&id);
+                        match r {
+                            Ok((tx, rx)) => m.start(tx, rx).await?,
+                            // Refused while the dial was being set up: counted
+                            // like a refusal during a session.
+                            Err(e) if core_net::is_refusal(&e) => {
+                                let peer = printable(&m.paired.name(&id));
+                                note_refusal(&mut m.refused, &shared.status, &peer, id);
+                            }
+                            Err(_) => {
+                                m.not_before.insert(id, tokio::time::Instant::now() + REDIAL);
+                            }
+                        }
+                    }
+                    Opening::Accepted(Ok((tx, rx))) => m.start(tx, rx).await?,
+                    Opening::Accepted(Err(e)) => eprintln!("{}", printable(&format!("{e:#}"))),
+                }
+            }
+            event = hub.recv() => match event {
+                // The hub only stops once this has returned.
+                None => bail!("the sync hub stopped"),
+                Some(HubEvent::LinkEnded { peer, error }) => {
+                    // The event names no link: it may be about one replaced
+                    // already. Ending the current one too keeps the hub and
+                    // this list in step (at worst the device reconnects).
+                    let _ = m.links.send(LinkCmd::Down { peer }).await;
+                    if let Some(s) = m.sessions.remove(&peer) {
+                        m.ended(peer, s, error);
+                    }
+                }
+                Some(HubEvent::Local(event)) => report_event(&shared.status, event, None),
+                Some(HubEvent::Sync(peer, event)) => {
+                    let name = m.name(&peer);
+                    report_event(&shared.status, event, Some(name));
+                }
+            },
         }
-        let paired = config::Paired::load(dir)?;
+    }
+}
+
+/// The state of [`serve`].
+struct Manager<'a> {
+    shared: &'a Shared,
+    links: mpsc::Sender<LinkCmd>,
+    me: EndpointId,
+    sessions: HashMap<EndpointId, Session>,
+    /// Devices being dialled right now.
+    dialing: HashSet<EndpointId>,
+    /// Not dialled before this moment (a failed dial, a session that ended).
+    not_before: HashMap<EndpointId, tokio::time::Instant>,
+    refused: Refused,
+    /// The paired list as last read.
+    paired: config::Paired,
+}
+
+impl Manager<'_> {
+    /// A device's printable name.
+    fn name(&self, id: &EndpointId) -> String {
+        match self.sessions.get(id) {
+            Some(s) => s.name.clone(),
+            None => printable(&self.paired.name(id)),
+        }
+    }
+
+    /// Re-reads the paired list, ends the sessions of devices no longer
+    /// trusted, and dials every device that is due.
+    async fn round(
+        &mut self,
+        node: &Arc<Node>,
+        opening: &mut JoinSet<Opening>,
+    ) -> anyhow::Result<()> {
+        // Re-read every time: a device removed with  clipd forget  (or newly
+        // paired, or a pending line of a pairing in flight) counts at once.
+        self.paired = config::Paired::load(&self.shared.dir)?;
+        let gone: Vec<EndpointId> = self
+            .sessions
+            .keys()
+            .filter(|id| !self.paired.trusts(id))
+            .copied()
+            .collect();
+        for id in gone {
+            let _ = self.links.send(LinkCmd::Down { peer: id }).await;
+            if let Some(s) = self.sessions.remove(&id) {
+                eprintln!(
+                    "{} is no longer trusted (forgotten, or a pairing of it is in flight) - stopped syncing with it",
+                    s.name
+                );
+                self.forget_live(&id);
+                self.not_before
+                    .insert(id, tokio::time::Instant::now() + AFTER_SESSION);
+            }
+        }
         let now = tokio::time::Instant::now();
-        // Of two paired devices, the one with the smaller key dials and the other
-        // waits, so they never open two connections to each other. A device that
-        // refused us lately is left alone for a while.
-        let dial: Vec<EndpointId> = paired
+        // Of two paired devices, the one with the smaller key dials and the
+        // other waits, so they never open two connections to each other. A
+        // device that refused us lately is left alone for a while.
+        let due: Vec<EndpointId> = self
+            .paired
             .devices
             .iter()
             .map(|d| d.id)
-            .filter(|id| me.as_bytes() < id.as_bytes())
-            .filter(|id| trusted(&paired, id))
-            .filter(|id| refused.may_dial(id, now))
+            .filter(|id| self.me.as_bytes() < id.as_bytes())
+            .filter(|id| self.paired.trusts(id))
+            .filter(|id| !self.sessions.contains_key(id) && !self.dialing.contains(id))
+            .filter(|id| self.refused.may_dial(id, now))
+            .filter(|id| self.not_before.get(id).is_none_or(|t| *t <= now))
             .collect();
-        // Paired devices we would dial but do not trust right now (a pairing of
-        // them is in flight): looked at again every second, so a pending line
-        // taken back (failed, cancelled or expired pairing) dials them again.
-        let held_back = paired
-            .devices
-            .iter()
-            .any(|d| me.as_bytes() < d.id.as_bytes() && !trusted(&paired, &d.id));
-        let retry_at = refused.next_end(now);
-        round = round.wrapping_add(1);
-        let (tx, rx) = 'pick: {
-            if let Some(conn) = comeback.take() {
-                let fresh = config::Paired::load(dir)?;
-                match conn.clip_channel_from(|id| trusted(&fresh, id)).await {
-                    Ok(ch) => break 'pick ch,
-                    Err(e) => eprintln!("{}", printable(&format!("{e:#}"))),
-                }
-            }
-            // Pinned outside the accept loop, so incoming attempts (even refused
-            // ones) do not restart the dialling; dropped before the session starts.
-            let mut dialing = std::pin::pin!(dial_any(node, &dial, round));
-            loop {
-                tokio::select! {
-                    conn = incoming.recv() => {
-                        let Some(conn) = conn else { return Ok(()) };
-                        let fresh = config::Paired::load(dir)?;
-                        match conn.clip_channel_from(|id| trusted(&fresh, id)).await {
-                            Ok(ch) => break ch,
-                            Err(e) => eprintln!("{}", printable(&format!("{e:#}"))),
-                        }
-                    }
-                    dialed = &mut dialing => match dialed {
-                        Dialed::Channel(tx, rx) => break (tx, rx),
-                        // Refused while the dial was being set up: counted
-                        // like a refusal during a session.
-                        Dialed::Refused(id) => {
-                            let peer = printable(&paired.name(&id));
-                            note_refusal(&mut refused, status, &peer, id);
-                            continue 'rounds;
-                        }
-                    },
-                    // Paired list changed (a new device to dial): start over.
-                    _ = paired_rev.changed() => continue 'rounds,
-                    // A held-back device may be trusted again.
-                    _ = tokio::time::sleep(Duration::from_secs(1)), if held_back => {
-                        let fresh = config::Paired::load(dir)?;
-                        if paired.devices.iter().any(|d| {
-                            me.as_bytes() < d.id.as_bytes()
-                                && !trusted(&paired, &d.id)
-                                && trusted(&fresh, &d.id)
-                        }) {
-                            continue 'rounds;
-                        }
-                    }
-                    // A device that refused us may be dialled again.
-                    _ = tokio::time::sleep_until(retry_at.unwrap_or(now)), if retry_at.is_some() => {
-                        continue 'rounds
-                    }
-                }
-            }
-        };
-        let peer_id = tx.peer_id();
+        for id in due {
+            self.dialing.insert(id);
+            let node = node.clone();
+            opening.spawn(async move { Opening::Dialed(id, node.connect_clip(id).await) });
+        }
+        Ok(())
+    }
+
+    /// A connection is ready: it becomes the device's session (replacing an
+    /// older one of the same device), if the device is still trusted.
+    async fn start(&mut self, tx: ClipTx, rx: ClipRx) -> anyhow::Result<()> {
+        let peer = tx.peer_id();
         // Check again right before syncing: the device may have been forgotten
         // while we were dialling it.
-        let now = config::Paired::load(dir)?;
-        if !trusted(&now, &peer_id) {
+        let now = config::Paired::load(&self.shared.dir)?;
+        if !now.trusts(&peer) {
             tx.close();
-            continue;
+            return Ok(());
         }
-        let peer = printable(&now.name(&peer_id));
-        let link = tx.link();
-        let (events_tx, events) = mpsc::unbounded_channel();
-        let ctl = shared.ctl.subscribe();
-        let result = tokio::select! {
-            r = run_sync_events(&mut *clip, tx, rx, opts, ctl, Some(events_tx)) => r,
-            _ = untrusted(dir, peer_id) => {
-                eprintln!(
-                    "{peer} is no longer trusted (forgotten, or a pairing of it is in flight) - stopped syncing with it"
-                );
-                Ok(())
-            }
-            // "Connected" only once the other side really syncs with us: a
-            // device busy with another one lets the connection in, then turns
-            // it away without ever answering.
-            // Also keeps the peer's password setting in the status, live.
-            _ = watch_peer(&link, status, &peer, peer_id) => Ok(()),
-            _ = report_events(events, status, &peer) => Ok(()),
-            // One peer at a time: others are turned away at once ("busy"), so
-            // their dial fails instead of waiting in a queue. The same peer
-            // coming back replaces this (dead) session.
-            conn = turn_away_others(&mut incoming, peer_id) => {
-                eprintln!("{peer} connected again - replacing the old connection");
-                comeback = Some(conn);
-                Ok(())
+        let name = printable(&now.name(&peer));
+        // Its switches as they are now (fail closed if they cannot be read).
+        let trust = match config::Trust::load(&self.shared.dir) {
+            Ok(t) => t.get(&peer),
+            Err(e) => {
+                eprintln!("{e:#} - sending nothing to {name} automatically");
+                config::DeviceTrust::unasked()
             }
         };
-        // The untrusted branch drops the session before it can clean up.
-        clip.wipe_secret();
-        status.send_modify(clear_connected);
-        if link.was_refused() {
-            note_refusal(&mut refused, status, &peer, peer_id);
-        } else {
-            if link.answered() {
-                // A real session: a refusal from before is over.
-                refused.answered(&peer_id);
-                status.send_if_modified(|s| {
-                    let was = s.refused_by.as_deref() == Some(peer.as_str());
-                    if was {
-                        s.refused_by = None;
-                    }
-                    was
-                });
-            }
-            match result {
-                Ok(()) => eprintln!("stopped syncing with {peer}"),
-                Err(e) => eprintln!("lost {peer}: {}", printable(&format!("{e:#}"))),
+        let policy = LinkPolicy {
+            auto: trust.auto,
+            passwords: trust.passwords,
+        };
+        let link = tx.link();
+        let up = LinkCmd::Up {
+            peer,
+            tx,
+            rx,
+            policy,
+        };
+        if self.links.send(up).await.is_err() {
+            bail!("the sync hub stopped");
+        }
+        let session = Session {
+            name: name.clone(),
+            link,
+            answered: false,
+        };
+        if self.sessions.insert(peer, session).is_some() {
+            // It restarted (app, sleep, network change): its old connection is
+            // dead, but QUIC would only notice after its idle timeout. Its id
+            // is proven by its key, so no other device can take this over.
+            eprintln!("{name} connected again - replacing the old connection");
+            // Connected again once the new connection answers.
+            self.forget_live(&peer);
+        }
+        Ok(())
+    }
+
+    /// A session's link ended by itself.
+    fn ended(&mut self, peer: EndpointId, s: Session, error: Option<String>) {
+        self.forget_live(&peer);
+        if s.link.was_refused() {
+            note_refusal(&mut self.refused, &self.shared.status, &s.name, peer);
+            return;
+        }
+        let answered = s.link.answered();
+        if answered {
+            // A real session: a refusal from before is over.
+            self.refused.answered(&peer);
+            self.shared.status.send_if_modified(|st| {
+                let was = st.refused_by.as_deref() == Some(s.name.as_str());
+                if was {
+                    st.refused_by = None;
+                }
+                was
+            });
+        }
+        match error {
+            None => eprintln!("stopped syncing with {}", s.name),
+            Some(e) => eprintln!("lost {}: {}", s.name, printable(&e)),
+        }
+        // A device that never answered (e.g. a v0.2.0 one busy with another
+        // device) waits longer before the next try.
+        let wait = if answered { AFTER_SESSION } else { REDIAL };
+        self.not_before
+            .insert(peer, tokio::time::Instant::now() + wait);
+    }
+
+    /// Looks at every session: a device that answered shows as connected,
+    /// with its password setting kept live.
+    fn look(&mut self) {
+        for s in self.sessions.values_mut() {
+            if !s.answered && s.link.answered() {
+                s.answered = true;
+                eprintln!("syncing with {} - copy something on either device", s.name);
             }
         }
-        // A device that came back is waiting on its connection: take it now.
-        if comeback.is_none() {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    }
-}
-
-/// How often the peer's password setting is looked at (a cheap atomic read).
-const PEER_LOOK: Duration = Duration::from_millis(100);
-
-/// Sets `connected` once the peer has answered, then keeps `peer_passwords`
-/// in step with what it announces. Never returns.
-async fn watch_peer(
-    link: &core_net::ClipLink,
-    status: &watch::Sender<Status>,
-    peer: &str,
-    peer_id: EndpointId,
-) {
-    while !link.answered() {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    eprintln!("syncing with {peer} - copy something on either device");
-    status.send_modify(|s| {
-        s.connected = Some(peer.to_owned());
-        s.connected_id = Some(peer_id);
-        s.peer_passwords = link.peer_passwords();
-    });
-    loop {
-        tokio::time::sleep(PEER_LOOK).await;
-        let now = link.peer_passwords();
+        let sessions = &self.sessions;
         // Only real changes: the tray redraws on every status change.
-        status.send_if_modified(|s| {
-            let changed = s.peer_passwords != now;
-            s.peer_passwords = now;
+        self.shared.live.send_if_modified(|live| {
+            let mut changed = false;
+            for (id, s) in sessions.iter().filter(|(_, s)| s.answered) {
+                let now = s.link.peer_passwords();
+                if live.get(id) != Some(&now) {
+                    live.insert(*id, now);
+                    changed = true;
+                }
+            }
             changed
         });
     }
-}
 
-/// Counts the session's [`SyncEvent`]s into the status. Never returns.
-async fn report_events(
-    mut events: mpsc::UnboundedReceiver<SyncEvent>,
-    status: &watch::Sender<Status>,
-    peer: &str,
-) {
-    while let Some(event) = events.recv().await {
-        match event {
-            SyncEvent::PasswordHeldBack => status.send_modify(|s| {
-                s.passwords_held_back = s.passwords_held_back.wrapping_add(1);
-                s.held_back_by = Some(peer.to_owned());
-            }),
-            SyncEvent::SuspectHeld { app } => status.send_modify(|s| {
-                s.suspects_held = s.suspects_held.wrapping_add(1);
-                s.held_suspect = Some(HeldSuspect { app });
-            }),
-            SyncEvent::HeldCleared => status.send_modify(|s| s.held_suspect = None),
-            SyncEvent::CopyIgnored { app } => status.send_modify(|s| {
-                s.ignored_copies = s.ignored_copies.wrapping_add(1);
-                s.last_copy_ignored = true;
-                s.last_copy_app = app;
-            }),
-            SyncEvent::LocalCopy { app } => status.send_modify(|s| {
-                s.last_copy_ignored = false;
-                s.last_copy_app = app;
-            }),
-        }
-    }
-    std::future::pending().await
-}
-
-/// Turns away every clip connection from another device that arrives during a
-/// session. Returns a new connection from the session's own device: it was
-/// restarted (app, sleep, network change) and its old connection is dead, but
-/// QUIC would only notice that after its idle timeout (about 30 s of "busy").
-/// The device id is proven by its key in the handshake, so no other device can
-/// take over a session this way. Never returns otherwise, also not when the
-/// queue closes (the session ends on its own).
-async fn turn_away_others(incoming: &mut mpsc::Receiver<Accepted>, peer: EndpointId) -> Accepted {
-    while let Some(conn) = incoming.recv().await {
-        if conn.remote_id() == peer {
-            return conn;
-        }
-        conn.turn_away("busy with another device");
-    }
-    std::future::pending().await
-}
-
-/// Resolves once `id` is no longer trusted for sync (checked every second):
-/// forgotten, or a pairing of it is in flight (a pending line, also one left
-/// by a rollback that could not be written). Same check as for a new
-/// connection ([`config::Paired::trusts`]).
-async fn untrusted(dir: &Path, id: EndpointId) {
-    loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        if config::Paired::load(dir).is_ok_and(|p| !p.trusts(&id)) {
-            return;
-        }
+    /// `id` is no longer shown as connected.
+    fn forget_live(&self, id: &EndpointId) {
+        self.shared
+            .live
+            .send_if_modified(|live| live.remove(id).is_some());
     }
 }
 
-/// Tries the devices this one should dial until one answers, starting with a
-/// different device each round so one that keeps hanging up cannot starve the
-/// others. Never returns if there is nobody to dial (the other side dials us).
-/// How a dial ended.
-enum Dialed {
-    Channel(ClipTx, ClipRx),
-    /// This device refused us as not paired before the channel was set up.
-    Refused(EndpointId),
+/// Counts one hub event into the status; `peer` names the device it is about.
+fn report_event(status: &watch::Sender<Status>, event: SyncEvent, peer: Option<String>) {
+    match event {
+        SyncEvent::PasswordHeldBack => status.send_modify(|s| {
+            s.passwords_held_back = s.passwords_held_back.wrapping_add(1);
+            s.held_back_by = peer;
+        }),
+        SyncEvent::SuspectHeld { app } => status.send_modify(|s| {
+            s.suspects_held = s.suspects_held.wrapping_add(1);
+            s.held_suspect = Some(HeldSuspect { app });
+        }),
+        SyncEvent::HeldCleared => status.send_modify(|s| s.held_suspect = None),
+        SyncEvent::CopyIgnored { app } => status.send_modify(|s| {
+            s.ignored_copies = s.ignored_copies.wrapping_add(1);
+            s.last_copy_ignored = true;
+            s.last_copy_app = app;
+        }),
+        SyncEvent::LocalCopy { app } => status.send_modify(|s| {
+            s.last_copy_ignored = false;
+            s.last_copy_app = app;
+        }),
+    }
 }
 
 /// It forgot us: say so (also in the status, for the app), and do not dial it
@@ -1401,25 +1558,6 @@ fn note_refusal(refused: &mut Refused, status: &watch::Sender<Status>, peer: &st
     if refused.note(id, tokio::time::Instant::now()) {
         eprintln!("{peer} does not know this device any more - pair again");
         status.send_modify(|s| s.refused_by = Some(peer.to_owned()));
-    }
-}
-
-async fn dial_any(node: &Node, dial: &[EndpointId], round: usize) -> Dialed {
-    if dial.is_empty() {
-        return std::future::pending().await;
-    }
-    let mut next = round % dial.len();
-    loop {
-        for _ in 0..dial.len() {
-            let id = dial[next];
-            next = (next + 1) % dial.len();
-            match node.connect_clip(id).await {
-                Ok((tx, rx)) => return Dialed::Channel(tx, rx),
-                Err(e) if core_net::is_refusal(&e) => return Dialed::Refused(id),
-                Err(_) => {}
-            }
-        }
-        tokio::time::sleep(REDIAL).await;
     }
 }
 
@@ -1438,7 +1576,8 @@ mod tests {
         paired.add(id(2), "iPhone");
         paired.add(id(3), "Laptop");
         let nearby: BTreeSet<_> = [id(1), id(3), id(9)].into();
-        let list = device_states(&paired, Some(id(1)), Some(false), &nearby);
+        let live: Live = [(id(1), Some(false))].into();
+        let list = device_states(&paired, &config::Trust::default(), &live, &nearby);
         let states: Vec<_> = list.iter().map(|d| (d.name.as_str(), d.state)).collect();
         assert_eq!(states[0], ("Mac", DeviceState::Connected));
         assert_eq!(states[1], ("iPhone", DeviceState::NotNearby));
@@ -1447,6 +1586,11 @@ mod tests {
         // The peer's password setting belongs to the connected device only.
         assert_eq!(list[0].peer_passwords, Some(false));
         assert!(list[1..].iter().all(|d| d.peer_passwords.is_none()));
+        assert!(list[0].connected && list[1..].iter().all(|d| !d.connected));
+        // No trust line: an old pairing, my device.
+        assert_eq!(list[1].owner, config::Owner::Mine);
+        assert!(list[1].auto && list[1].passwords_allowed);
+        assert_eq!(list[3].owner, config::Owner::Unasked);
         assert_eq!(list[3].id, id(9));
         assert!(list[3].name.starts_with("device "));
         assert_eq!(list.len(), 4);
@@ -1458,15 +1602,12 @@ mod tests {
         let t0 = tokio::time::Instant::now();
         let mut r = Refused::default();
         assert!(r.may_dial(&id(1), t0));
-        assert_eq!(r.next_end(t0), None);
         // First refusal: maybe still provisional there; retried after REDIAL.
         assert!(!r.note(id(1), t0), "the first refusal is not reported");
         assert!(!r.may_dial(&id(1), t0 + Duration::from_secs(1)));
         assert!(r.may_dial(&id(2), t0), "only the device that refused");
-        assert_eq!(r.next_end(t0), Some(t0 + REDIAL));
         let t1 = t0 + REDIAL;
-        assert!(r.may_dial(&id(1), t1));
-        assert_eq!(r.next_end(t1), None, "the wait ran out");
+        assert!(r.may_dial(&id(1), t1), "the wait ran out");
         // Second: reported, and a long wait.
         assert!(r.note(id(1), t1));
         assert!(!r.may_dial(&id(1), t1 + REFUSED_BACKOFF - Duration::from_millis(1)));
