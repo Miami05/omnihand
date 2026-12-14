@@ -71,7 +71,7 @@ time. There is no limit on the number of devices. It was tested with 10: all con
   nine pairings, not 45. Offline devices get the introduction when they next connect. Only devices
   marked "my device" can introduce others.
 - **Remove everywhere.** *Forget* asks `Also remove <name> from your other devices?` Yes shuts a
-  lost device out of all your devices (offline ones as soon as they connect again). A device that got a "removed everywhere" message
+  lost device out of all your devices (an offline one the next time it connects with the device where you clicked Forget). A device that got a "removed everywhere" message
   accepts that device again only after you pair with it directly; automatic introductions are
   blocked on purpose. A plain remove also stops old introductions from bringing the device back.
 - **Mixed versions.** A v0.2.0 device keeps syncing, but it syncs with only one newer device at a time (the others are turned away as busy),

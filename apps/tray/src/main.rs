@@ -39,9 +39,9 @@ use lifecycle::{Lifecycle, Started};
 use serde::Serialize;
 use status::{
     CONFIRM_TEXT, CONFIRM_TITLE, HELD_PAUSED_TEXT, NOTICE_GAP, RateLimit, SEND_HELD_LABEL,
-    SKIPPED_TEXT, SUSPECT_NOTICE_GAP, StatusDto, exclude_label, exclude_offer, held_back_holds,
-    held_back_text, held_text, menu_text, notices, passwords_line, pause_label,
-    shortcut_taken_text, state_label, tooltip,
+    SKIPPED_TEXT, SUSPECT_NOTICE_GAP, StatusDto, did_not_work, exclude_label, exclude_offer,
+    held_back_holds, held_back_text, held_text, menu_text, not_saved, notices, passwords_line,
+    pause_label, shortcut_taken_text, state_label, tooltip,
 };
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -71,8 +71,9 @@ struct AppState {
     life: Lifecycle<EngineHandle>,
     /// Why the engine is not running (e.g. "already running").
     start_error: Mutex<Option<String>>,
-    /// The last change of "Also sync passwords" could not be saved (why).
-    save_error: Mutex<Option<String>>,
+    /// The last thing the user asked for that did not work, worded for the
+    /// notices ("Not saved: ..." for a setting, see [`status::not_saved`]).
+    error_notice: Mutex<Option<String>>,
     /// The last "Password not sent" text, shown in the menu and window too
     /// (the OS notification can be missed, or not shown at all).
     held_back: Mutex<Option<String>>,
@@ -114,7 +115,7 @@ impl AppState {
             dir,
             life: Lifecycle::new(),
             start_error: Mutex::new(None),
-            save_error: Mutex::new(None),
+            error_notice: Mutex::new(None),
             held_back: Mutex::new(None),
             paused: Mutex::new(false),
             pause_until: Mutex::new(None),
@@ -246,7 +247,7 @@ impl AppState {
     fn notices(&self, s: &Status) -> Vec<String> {
         notices(
             s,
-            lock(&self.save_error).as_deref(),
+            lock(&self.error_notice).as_deref(),
             lock(&self.held_back).as_deref(),
         )
     }
@@ -257,7 +258,7 @@ impl AppState {
         if let Some(e) = &e {
             eprintln!("{e}");
         }
-        *lock(&self.save_error) = e;
+        *lock(&self.error_notice) = e.as_deref().map(not_saved);
     }
 }
 
@@ -306,7 +307,7 @@ async fn forward_status(app: AppHandle, mut rx: tokio::sync::watch::Receiver<Sta
             let mut text = lock(&state.held_back);
             if new_held_back {
                 held_back = s.passwords_held_back;
-                *text = Some(held_back_text(s.held_back_by.as_deref()));
+                *text = Some(held_back_text(&s));
             } else if text.is_some() && !held_back_holds(&s) {
                 *text = None;
             }
@@ -323,7 +324,7 @@ async fn forward_status(app: AppHandle, mut rx: tokio::sync::watch::Receiver<Sta
             }
         }
         if new_held_back {
-            notify_held_back(&app, s.held_back_by.as_deref());
+            notify_held_back(&app, &s);
         }
         // Only when a copy is held now: a count that moved down (a restarted
         // engine) or a copy already sent is no news.
@@ -367,9 +368,9 @@ fn tick_pause(app: &AppHandle) {
     }
 }
 
-/// "Password not sent: <device> does not accept passwords", rate-limited.
-fn notify_held_back(app: &AppHandle, device: Option<&str>) {
-    notify(app, |st| &st.notices, held_back_text(device));
+/// "Password not sent: <device> ...", rate-limited.
+fn notify_held_back(app: &AppHandle, s: &Status) {
+    notify(app, |st| &st.notices, held_back_text(s));
 }
 
 /// A notification, rate-limited per kind (`limit` picks the kind's limit):
@@ -666,7 +667,7 @@ fn on_menu(app: &AppHandle, id: &str) {
                 && let Err(e) = h.exclude_app(&id["exclude:".len()..])
             {
                 eprintln!("{e:#}");
-                *lock(&state.save_error) = Some(format!("{e:#}"));
+                *lock(&state.error_notice) = Some(not_saved(&format!("{e:#}")));
             }
             refresh(app);
         }
@@ -694,7 +695,7 @@ fn on_menu(app: &AppHandle, id: &str) {
         id if id.starts_with("sendto:") => {
             if let Err(e) = send_to_device(app, &id["sendto:".len()..]) {
                 eprintln!("{e}");
-                *lock(&state.save_error) = Some(e);
+                *lock(&state.error_notice) = Some(did_not_work(&e));
                 refresh(app);
             }
         }
@@ -882,7 +883,7 @@ fn apply_trust(
             Ok(engine::TrustUpdate::NeedsConfirm) => ask_trust(app, &h, key, auto, passwords),
             Err(e) => {
                 eprintln!("{e:#}");
-                *lock(&state.save_error) = Some(format!("{e:#}"));
+                *lock(&state.error_notice) = Some(not_saved(&format!("{e:#}")));
             }
         }
     }

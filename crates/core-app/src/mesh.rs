@@ -177,8 +177,12 @@ pub(crate) fn my_device(dir: &Path, id: &EndpointId) -> bool {
 pub(crate) enum Applied {
     /// A device was added as "my device" (its name).
     Added { id: EndpointId, name: String },
-    /// A device was dropped and marked forgotten.
-    Forgot(EndpointId),
+    /// A device was marked forgotten; `name`: its paired name if it was
+    /// paired here (and is now dropped).
+    Forgot {
+        id: EndpointId,
+        name: Option<String>,
+    },
 }
 
 /// Applies a batch from `from` on this device (`me`). Refused (error, nothing
@@ -247,8 +251,11 @@ pub(crate) fn receive(
                 }
             }
             MeshMsg::Forget { .. } => {
-                forget_here(dir, id)?;
-                applied.push(Applied::Forgot(id));
+                let (before, removed) = forget_here(dir, id)?;
+                applied.push(Applied::Forgot {
+                    id,
+                    name: removed.then(|| before.name(&id)),
+                });
             }
         }
     }
@@ -653,7 +660,13 @@ mod tests {
         })
         .unwrap();
         let got = receive(&dir, id(9), id(1), &[forget(3), forget(9), forget(1)]).unwrap();
-        assert_eq!(got, vec![Applied::Forgot(id(3))]);
+        assert_eq!(
+            got,
+            vec![Applied::Forgot {
+                id: id(3),
+                name: Some("Stolen".into())
+            }]
+        );
         assert!(!paired(&dir, 3) && forgotten(&dir, 3));
         assert!(paired(&dir, 1) && paired(&dir, 2), "not the sender, not me");
         let text = fs::read_to_string(dir.join("trust")).unwrap();

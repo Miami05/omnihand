@@ -938,9 +938,12 @@ impl EngineHandle {
     }
 
     /// "Send clipboard to": sends the current clipboard text to this device
-    /// once, whatever its switches say. Fails if it is not connected. (A
-    /// password is only sent after the caller's own confirmation: that
-    /// dialog is the app's job.)
+    /// once, whatever its "receives automatically" switch says. Fails if it is
+    /// not connected. Nobody is asked first: a marked password still goes
+    /// only as a password and only where passwords are allowed (this device's
+    /// setting, the device's switch and its own answer); a copy from an
+    /// ignored app is never sent; a copy that only looks like a password goes
+    /// as normal text (the user chose the device).
     pub fn send_to(&self, id: EndpointId) -> anyhow::Result<()> {
         let shared = self.shared();
         if !shared.live.borrow().contains_key(&id) {
@@ -1263,8 +1266,14 @@ async fn receive_mesh(conn: Accepted, shared: &Shared, me: EndpointId) {
                             eprintln!("{notice}");
                             shared.status.send_modify(|s| s.notice = Some(notice));
                         }
-                        mesh::Applied::Forgot(id) => {
+                        mesh::Applied::Forgot { id, name } => {
                             eprintln!("{by} removed {id} from this device's paired devices");
+                            // Shown like an introduction: something another
+                            // device changed here (only if it was paired here).
+                            if let Some(name) = name {
+                                let notice = format!("{} removed (by {by})", printable(name));
+                                shared.status.send_modify(|s| s.notice = Some(notice));
+                            }
                         }
                     }
                 }

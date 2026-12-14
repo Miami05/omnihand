@@ -2193,6 +2193,12 @@ async fn forgetting_spreads() -> anyhow::Result<()> {
     for x in [&b, &c] {
         assert!(!paired_with(x, nid), "{} dropped N", x.name);
         assert!(forgot(x, nid), "{} marked N forgotten", x.name);
+        assert_eq!(
+            x.handle.status().notice.as_deref(),
+            Some("fspread-n removed (by fspread-a)"),
+            "{} says so",
+            x.name
+        );
     }
     // N still has them paired, but cannot get back in.
     n.clip.copy("from-the-stolen-one");

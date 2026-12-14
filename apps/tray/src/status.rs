@@ -193,10 +193,20 @@ pub fn passwords_line(s: &Status) -> Option<(String, bool)> {
     })
 }
 
-/// The notification for a password that was held back.
-pub fn held_back_text(device: Option<&str>) -> String {
-    let device = device.unwrap_or("the other device");
-    format!("Password not sent: {device} does not accept passwords")
+/// The notification for a password that was held back, naming why: the
+/// device's "Also receives my passwords" switch is off here, or the device
+/// itself does not accept passwords.
+pub fn held_back_text(s: &Status) -> String {
+    let device = s.held_back_by.as_deref().unwrap_or("the other device");
+    let switch_off_here = s
+        .held_back_id
+        .and_then(|id| s.devices.iter().find(|d| d.id == id))
+        .is_some_and(|d| !d.passwords_allowed);
+    if switch_off_here {
+        format!("Password not sent: {device} may not receive passwords (its switch here is off)")
+    } else {
+        format!("Password not sent: {device} does not accept passwords")
+    }
 }
 
 /// The notification for a copy held back as a suspected password. Never
@@ -263,19 +273,30 @@ pub fn shortcut_taken_text() -> String {
     format!("Shortcut {} is used by another app", shortcut_name())
 }
 
+/// The notice for a setting that could not be saved.
+pub fn not_saved(e: &str) -> String {
+    format!("Not saved: {e}")
+}
+
+/// The notice for anything else the user asked for that did not work (e.g.
+/// "Send clipboard to" a device that just went away).
+pub fn did_not_work(e: &str) -> String {
+    format!("Did not work: {e}")
+}
+
 /// "<device> does not know this device any more - pair again".
 pub fn refused_text(device: &str) -> String {
     format!("{device} does not know this device any more - pair again")
 }
 
-/// What the app tells the user besides the status, most urgent first: a
-/// setting that could not be saved, a device that forgot this one, a
+/// What the app tells the user besides the status, most urgent first: the
+/// last thing that did not work (worded already, see [`not_saved`]), a device that forgot this one, a
 /// password that was held back (also kept here because the OS notification
 /// can be missed or not shown).
-pub fn notices(s: &Status, save_error: Option<&str>, held_back: Option<&str>) -> Vec<String> {
+pub fn notices(s: &Status, error: Option<&str>, held_back: Option<&str>) -> Vec<String> {
     let mut out = Vec::new();
-    if let Some(e) = save_error {
-        out.push(format!("Not saved: {e}"));
+    if let Some(e) = error {
+        out.push(e.to_owned());
     }
     if let Some(device) = &s.refused_by {
         out.push(refused_text(device));
@@ -594,11 +615,22 @@ mod tests {
 
     #[test]
     fn held_back_notice_names_the_device_and_is_rate_limited() {
+        let mut s = running();
+        assert!(held_back_text(&s).contains("the other device"));
+        s.held_back_by = Some("Mac".into());
+        s.held_back_id = Some(id(1));
+        s.devices = vec![dev(1, "Mac", true, Owner::Mine)];
+        s.devices[0].passwords_allowed = true;
         assert_eq!(
-            held_back_text(Some("Mac")),
+            held_back_text(&s),
             "Password not sent: Mac does not accept passwords"
         );
-        assert!(held_back_text(None).contains("the other device"));
+        // The cause is this device's own switch for it.
+        s.devices[0].passwords_allowed = false;
+        assert_eq!(
+            held_back_text(&s),
+            "Password not sent: Mac may not receive passwords (its switch here is off)"
+        );
         let mut limit = RateLimit::new(NOTICE_GAP);
         let t0 = Instant::now();
         assert!(limit.allow(t0));
@@ -613,18 +645,22 @@ mod tests {
         let mut s = running();
         assert!(notices(&s, None, None).is_empty());
         s.refused_by = Some("Mac".into());
-        let held = held_back_text(Some("Mac"));
-        let n = notices(
-            &s,
-            Some("passwords are off now, but the setting could not be saved"),
-            Some(&held),
-        );
+        s.held_back_by = Some("Mac".into());
+        let held = held_back_text(&s);
+        let error = not_saved("passwords are off now, but the setting could not be saved");
+        let n = notices(&s, Some(&error), Some(&held));
         assert_eq!(n.len(), 3);
         assert!(n[0].starts_with("Not saved: passwords are off now"));
         assert_eq!(n[1], "Mac does not know this device any more - pair again");
         assert_eq!(n[2], "Password not sent: Mac does not accept passwords");
         let dto = StatusDto::new(&s, None, n.clone(), None);
         assert_eq!(dto.notices, n);
+        // Not every error is a failed save.
+        let e = did_not_work("that device is not connected right now");
+        assert_eq!(
+            notices(&running(), Some(&e), None),
+            vec!["Did not work: that device is not connected right now".to_owned()]
+        );
     }
 
     #[test]
