@@ -226,10 +226,9 @@ async fn devices() -> anyhow::Result<()> {
 /// Removes a paired device (e.g. a lost phone): it can no longer connect.
 fn forget(who: &str) -> anyhow::Result<()> {
     let dir = config::dir()?;
-    let n = config::Paired::update(&dir, |list| {
-        let n = list.remove(who);
-        (n, n > 0)
-    })?;
+    // Marked forgotten too: an introduction from another device cannot
+    // bring it back (a new pairing can).
+    let n = core_app::mesh::forget_by_name(&dir, who)?;
     if n == 0 {
         anyhow::bail!("no paired device called {who} - see  clipd devices");
     }

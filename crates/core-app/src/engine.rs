@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail};
@@ -310,6 +310,109 @@ struct Shared {
     /// Bumped whenever messages are queued in the mesh outbox: the session
     /// manager delivers to connected devices at once.
     outbox_rev: watch::Sender<u64>,
+    /// The mesh deliveries in flight; a forget everywhere waits for them.
+    flights: Arc<Flights>,
+    /// Devices added here by an introduction, and when. For a while such a
+    /// device may not know us yet (its own introduction of us is still on its
+    /// way), so its refusals do not count (see [`INTRODUCED_GRACE`]). In
+    /// memory only: after a restart refusals count as usual.
+    introduced: Mutex<HashMap<EndpointId, std::time::Instant>>,
+}
+
+/// How long refusals from a device we were introduced to do not count.
+const INTRODUCED_GRACE: Duration = Duration::from_secs(5 * 60);
+
+/// The mesh deliveries in flight. A delivery boards before it reads its
+/// batch and leaves once it removed what was taken; a forget everywhere
+/// closes the gate (no new boarding) and waits until the ones in flight left,
+/// so no introduction read before the forget lands after it.
+///
+/// Plain std sync: the waiting side is an [`EngineHandle`] call from the
+/// app's thread, while deliveries run on the engine's own runtime, so the
+/// wait never blocks a delivery it waits for.
+#[derive(Default)]
+struct Flights {
+    state: Mutex<FlightState>,
+    turn: Condvar,
+}
+
+#[derive(Default)]
+struct FlightState {
+    running: usize,
+    closed: bool,
+}
+
+/// One delivery in flight; leaving (also when aborted) is dropping it.
+struct Ticket(Arc<Flights>);
+
+/// The gate closed by a forget; opens again when dropped.
+struct Gate<'a> {
+    flights: &'a Flights,
+    /// Every delivery in flight left in time.
+    waited_out: bool,
+}
+
+impl Flights {
+    fn lock(&self) -> std::sync::MutexGuard<'_, FlightState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// A delivery may start; `None` while a forget runs.
+    fn board(self: &Arc<Self>) -> Option<Ticket> {
+        let mut st = self.lock();
+        if st.closed {
+            return None;
+        }
+        st.running += 1;
+        Some(Ticket(self.clone()))
+    }
+
+    /// Closes the gate and waits (at most `limit`) for the deliveries in
+    /// flight. A second forget waits for the first one's gate first.
+    fn close(&self, limit: Duration) -> Gate<'_> {
+        let end = std::time::Instant::now() + limit;
+        let mut st = self.lock();
+        let left =
+            |end: std::time::Instant| end.saturating_duration_since(std::time::Instant::now());
+        while st.closed {
+            st = self
+                .turn
+                .wait_timeout(st, left(end))
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+            if left(end).is_zero() {
+                break;
+            }
+        }
+        st.closed = true;
+        while st.running > 0 && !left(end).is_zero() {
+            st = self
+                .turn
+                .wait_timeout(st, left(end))
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+        Gate {
+            flights: self,
+            waited_out: st.running == 0,
+        }
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let mut st = self.0.lock();
+        st.running -= 1;
+        drop(st);
+        self.0.turn.notify_all();
+    }
+}
+
+impl Drop for Gate<'_> {
+    fn drop(&mut self) {
+        self.flights.lock().closed = false;
+        self.flights.turn.notify_all();
+    }
 }
 
 impl Shared {
@@ -438,6 +541,8 @@ where
         links: Mutex::new(None),
         trust_edit: Mutex::new(()),
         mesh_edit: Mutex::new(()),
+        flights: Arc::new(Flights::default()),
+        introduced: Mutex::new(HashMap::new()),
         outbox_rev,
     });
     let (cmd, cmd_rx) = mpsc::unbounded_channel();
@@ -629,26 +734,21 @@ impl EngineHandle {
     }
 
     /// Removes a paired device: it can no longer connect, and a session with
-    /// it ends within a few seconds. `false` if it was not paired.
+    /// it ends within a few seconds. It is marked forgotten (an introduction
+    /// from another device cannot bring it back; a new pairing can), and
+    /// nothing waits for it, or about it, any more. `false` if it was not
+    /// paired.
     pub fn forget(&self, id: EndpointId) -> anyhow::Result<bool> {
         let shared = self.shared();
-        let _edit = shared.mesh_edit.lock().unwrap_or_else(|p| p.into_inner());
-        let removed = config::Paired::update(&shared.dir, |list| {
-            let n = list.remove(&id.to_string());
-            (n > 0, n > 0)
-        })?;
-        if removed {
+        let r = {
+            let _edit = shared.mesh_edit.lock().unwrap_or_else(|p| p.into_inner());
+            mesh::forget_here(&shared.dir, id)
+        };
+        // Removed, or failed part-way: the session manager looks again.
+        if !matches!(r, Ok((_, false))) {
             shared.paired_rev.send_modify(|r| *r += 1);
         }
-        // Nothing waits for it, or about it, any more (not fatal: such
-        // messages are dropped before sending too).
-        if let Err(e) = mesh::Outbox::update(&shared.dir, |o| {
-            let changed = o.drop_device(&id);
-            ((), changed)
-        }) {
-            eprintln!("{e:#}");
-        }
-        Ok(removed)
+        Ok(r?.1)
     }
 
     /// "Also connect <new> with your other devices": `new` (a paired device
@@ -673,12 +773,24 @@ impl EngineHandle {
     /// back, drops every message waiting to or about it, and tells every
     /// other "my device" to forget it too (offline ones when they next
     /// connect). Returns how many devices are told.
+    ///
+    /// Blocks until mesh deliveries already in flight have ended (at most the
+    /// mesh timeout plus a little), so an introduction of `id` read before
+    /// this call can never land after it. Call it from the app's thread, not
+    /// from inside the engine.
     pub fn forget_everywhere(&self, id: EndpointId) -> anyhow::Result<usize> {
         let shared = self.shared();
+        let gate = shared
+            .flights
+            .close(core_net::pairchan::PAIR_TIMEOUT + Duration::from_secs(5));
+        if !gate.waited_out {
+            eprintln!("a delivery to another device is still running - forgetting anyway");
+        }
         let r = {
             let _edit = shared.mesh_edit.lock().unwrap_or_else(|p| p.into_inner());
             mesh::forget_everywhere(&shared.dir, id)
         };
+        drop(gate);
         // Whatever part of it was done: the session manager looks again.
         shared.paired_rev.send_modify(|r| *r += 1);
         let n = r?;
@@ -1042,13 +1154,22 @@ async fn receive_mesh(conn: Accepted, shared: &Shared, me: EndpointId) {
                     let _edit = shared.mesh_edit.lock().unwrap_or_else(|p| p.into_inner());
                     mesh::receive(dir, me, from, &msgs)
                 };
-                // Even a batch that failed half-way may have changed the list.
-                shared.paired_rev.send_modify(|r| *r += 1);
+                // Changed something, or failed half-way (it may have): the
+                // session manager looks again. A batch that changed nothing
+                // does not disturb it.
+                if !matches!(&applied, Ok(a) if a.is_empty()) {
+                    shared.paired_rev.send_modify(|r| *r += 1);
+                }
                 let applied = applied?;
                 let by = printable(&config::Paired::load(dir).unwrap_or_default().name(&from));
                 for a in &applied {
                     match a {
-                        mesh::Applied::Added { name, .. } => {
+                        mesh::Applied::Added { id, name } => {
+                            shared
+                                .introduced
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .insert(*id, std::time::Instant::now());
                             let notice = format!("{} added (introduced by {by})", printable(name));
                             eprintln!("{notice}");
                             shared.status.send_modify(|s| s.notice = Some(notice));
@@ -1380,6 +1501,14 @@ impl Refused {
         report
     }
 
+    /// Notes a refusal from a device we were introduced to lately: tried again
+    /// after [`REDIAL`], never reported (always `false`), not counted.
+    fn note_graced(&mut self, id: EndpointId, now: tokio::time::Instant) -> bool {
+        let e = self.0.entry(id).or_insert((now, 0));
+        e.0 = now + REDIAL;
+        false
+    }
+
     /// True if `id` may be dialled (its wait, if any, ran out).
     fn may_dial(&self, id: &EndpointId, now: tokio::time::Instant) -> bool {
         self.0.get(id).is_none_or(|(until, _)| *until <= now)
@@ -1549,7 +1678,8 @@ async fn serve(
                             // like a refusal during a session.
                             Err(e) if core_net::is_refusal(&e) => {
                                 let peer = printable(&m.paired.name(&id));
-                                note_refusal(&mut m.refused, &shared.status, &peer, id);
+                                let graced = m.graced(&id);
+                                note_refusal(&mut m.refused, &shared.status, &peer, id, graced);
                             }
                             Err(_) => {
                                 m.not_before.insert(id, tokio::time::Instant::now() + REDIAL);
@@ -1763,7 +1893,14 @@ impl Manager<'_> {
     fn ended(&mut self, peer: EndpointId, s: Session, error: Option<String>) {
         self.forget_live(&peer);
         if s.link.was_refused() {
-            note_refusal(&mut self.refused, &self.shared.status, &s.name, peer);
+            let graced = self.graced(&peer);
+            note_refusal(
+                &mut self.refused,
+                &self.shared.status,
+                &s.name,
+                peer,
+                graced,
+            );
             return;
         }
         let answered = s.link.answered();
@@ -1841,14 +1978,35 @@ impl Manager<'_> {
         };
         for id in due {
             if !outbox.entries().iter().any(|(to, _)| *to == id) {
+                // Nothing for it: not looked at again until something is
+                // queued (which clears this) or it comes up again.
+                self.mesh_due.insert(id, now + MESH_RETRY);
                 continue;
             }
+            // A forget everywhere is running: the next round tries again.
+            let Some(ticket) = self.shared.flights.board() else {
+                continue;
+            };
             self.mesh_due.insert(id, now + MESH_RETRY);
             self.delivering.insert(id);
             let (node, dir) = (self.node.clone(), self.shared.dir.clone());
-            let task = jobs.spawn(async move { (id, deliver_mesh(&node, &dir, id).await) });
+            let task = jobs.spawn(async move {
+                let took = deliver_mesh(&node, &dir, id).await;
+                drop(ticket);
+                (id, took)
+            });
             self.mesh_tasks.insert(task.id(), id);
         }
+    }
+
+    /// We were introduced to `id` lately: it may not know us yet.
+    fn graced(&self, id: &EndpointId) -> bool {
+        self.shared
+            .introduced
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .is_some_and(|t| t.elapsed() < INTRODUCED_GRACE)
     }
 
     /// `id` is no longer shown as connected.
@@ -1922,8 +2080,21 @@ fn report_event(status: &watch::Sender<Status>, event: SyncEvent, peer: Option<S
 
 /// It forgot us: say so (also in the status, for the app), and do not dial it
 /// again and again (see [`Refused`]).
-fn note_refusal(refused: &mut Refused, status: &watch::Sender<Status>, peer: &str, id: EndpointId) {
-    if refused.note(id, tokio::time::Instant::now()) {
+/// `graced`: we were introduced to it lately, so it may simply not know us
+/// yet: tried again soon, never reported.
+fn note_refusal(
+    refused: &mut Refused,
+    status: &watch::Sender<Status>,
+    peer: &str,
+    id: EndpointId,
+    graced: bool,
+) {
+    let now = tokio::time::Instant::now();
+    if graced {
+        refused.note_graced(id, now);
+        return;
+    }
+    if refused.note(id, now) {
         eprintln!("{peer} does not know this device any more - pair again");
         status.send_modify(|s| s.refused_by = Some(peer.to_owned()));
     }
@@ -1963,6 +2134,57 @@ mod tests {
         assert!(list[3].name.starts_with("device "));
         assert_eq!(list.len(), 4);
     }
+    /// Race fix: a device we were introduced to lately may not know us yet;
+    /// its refusals are retried soon and never reported.
+    #[test]
+    fn a_fresh_introduction_refusing_is_retried_soon_and_not_reported() {
+        let t0 = tokio::time::Instant::now();
+        let mut r = Refused::default();
+        for i in 0..5u32 {
+            let t = t0 + REDIAL * i;
+            assert!(!r.note_graced(id(1), t), "never reported");
+            assert!(!r.may_dial(&id(1), t + REDIAL - Duration::from_millis(1)));
+            assert!(r.may_dial(&id(1), t + REDIAL), "no long wait");
+        }
+        // Outside the grace: counted as usual (the first one free).
+        assert!(!r.note(id(2), t0));
+        assert!(r.note(id(2), t0 + REDIAL));
+    }
+
+    /// Fix I-2: a forget everywhere waits for deliveries in flight, and none
+    /// starts while it runs.
+    #[test]
+    fn a_forget_waits_for_mesh_deliveries_in_flight() {
+        let f = Arc::new(Flights::default());
+        let ticket = f.board().expect("no forget running");
+        let f2 = f.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let gate = f2.close(Duration::from_secs(10));
+            tx.send(gate.waited_out).unwrap();
+            // While the gate is held, no new delivery boards.
+            assert!(f2.board().is_none());
+            drop(gate);
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the forget must wait for the delivery"
+        );
+        drop(ticket);
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "done in time"
+        );
+        waiter.join().unwrap();
+        assert!(f.board().is_some(), "open again");
+        // A delivery that never ends does not hold a forget for ever.
+        let stuck = f.board().unwrap();
+        let gate = f.close(Duration::from_millis(100));
+        assert!(!gate.waited_out);
+        drop(gate);
+        drop(stuck);
+    }
+
     /// A device that refused us is retried soon once, then left alone for a
     /// while (and reported).
     #[test]

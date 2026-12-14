@@ -2082,13 +2082,46 @@ async fn a_friend_cannot_introduce() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Long enough for two dials of the session manager, REDIAL (5 s) apart.
+const REDIAL_TWICE: Duration = Duration::from_secs(12);
+
+/// Two device keys (as hex for `device.key`), the first one's public key
+/// smaller: that device dials the other.
+fn ordered_keys() -> (String, String) {
+    let hex = |b: &[u8; 32]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    for seed in 1u8.. {
+        let (x, y) = ([seed; 32], [seed.wrapping_add(100); 32]);
+        let (px, py) = (
+            iroh::SecretKey::from_bytes(&x).public(),
+            iroh::SecretKey::from_bytes(&y).public(),
+        );
+        if px.as_bytes() < py.as_bytes() {
+            return (hex(&x), hex(&y));
+        }
+        if py.as_bytes() < px.as_bytes() {
+            return (hex(&y), hex(&x));
+        }
+    }
+    unreachable!()
+}
+
+/// [`dev`] with a given device key.
+fn dev_with_key(name: &str, key_hex: &str) -> anyhow::Result<Dev> {
+    let dir = fresh_dir(name);
+    std::fs::write(dir.join("device.key"), key_hex)?;
+    start_dev(dir, options(name), TestClip::default())
+}
+
 /// 2g 5.6: a device that is offline gets the introduction when it is back.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_offline_device_is_introduced_when_it_comes_back() -> anyhow::Result<()> {
+    // Worst case on purpose: N's key is the smaller one, so N dials C (and C
+    // never dials N), and N finds C well before A can tell C about N.
+    let (nkey, ckey) = ordered_keys();
     let mut a = dev("intro-off-a")?;
     let b = dev("intro-off-b")?;
-    let c = dev("intro-off-c")?;
-    let mut n = dev("intro-off-n")?;
+    let c = dev_with_key("intro-off-c", &ckey)?;
+    let mut n = dev_with_key("intro-off-n", &nkey)?;
     write_pairing(&a, &b).await?;
     write_pairing(&a, &c).await?;
     assert!(wait_status(&mut a, 30, |s| s.connected_count == 2).await);
@@ -2104,23 +2137,26 @@ async fn an_offline_device_is_introduced_when_it_comes_back() -> anyhow::Result<
         outbox(&a)
     );
     let mut c2 = start_dev(cdir, options("intro-off-c"), TestClip::default())?;
-    know_each_other(&a, &c2).await?;
-    assert!(
-        eventually(30, || paired_with(&c2, nid)).await,
-        "A tells C about N once C is back"
-    );
-    assert_eq!(
-        config::Trust::load(&c2.dir)?.get(&nid),
-        config::DeviceTrust::mine()
-    );
-    // Only now can N find C (no discovery in tests). Earlier, C would turn N
-    // away as unknown, and twice in a row makes N wait REFUSED_BACKOFF.
+    // N finds C before A told C about N: C turns N away until then (two
+    // refusals at least, REDIAL apart), which must not make N wait
+    // REFUSED_BACKOFF or say "pair again" (it was introduced to C lately).
     know_each_other(&n, &c2).await?;
+    tokio::time::sleep(REDIAL_TWICE).await;
+    know_each_other(&a, &c2).await?;
     assert!(
         wait_status(&mut c2, 30, |s| shows(s, nid)).await,
         "C meets N once it is back"
     );
     assert!(wait_status(&mut n, 15, |s| shows(s, cid)).await);
+    assert_eq!(
+        config::Trust::load(&c2.dir)?.get(&nid),
+        config::DeviceTrust::mine()
+    );
+    assert_eq!(
+        n.handle.status().refused_by,
+        None,
+        "never told to pair again"
+    );
     assert!(outbox(&a).trim().is_empty(), "{}", outbox(&a));
     stop(&[&a, &b, &c2, &n]);
     Ok(())
@@ -2240,5 +2276,20 @@ async fn a_forgotten_device_is_not_reintroduced() -> anyhow::Result<()> {
     assert!(paired_with(&b, nid) && !forgot(&b, nid));
     assert!(connected(&mut b, &mut n).await);
     stop(&[&a, &b, &n]);
+    Ok(())
+}
+
+/// Ruling (a): a plain forget marks the device forgotten too, so an older
+/// introduction cannot bring it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_forget_marks_the_device_forgotten() -> anyhow::Result<()> {
+    let a = dev("plainforget-a")?;
+    let b = dev("plainforget-b")?;
+    write_pairing(&a, &b).await?;
+    assert!(a.handle.forget(b.id)?);
+    assert!(!paired_with(&a, b.id) && forgot(&a, b.id));
+    assert!(!a.handle.forget(b.id)?, "not paired any more");
+    assert!(forgot(&a, b.id));
+    stop(&[&a, &b]);
     Ok(())
 }

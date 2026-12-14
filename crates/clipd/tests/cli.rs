@@ -192,3 +192,31 @@ fn pair_flags_set_the_owner() {
         "{join_trust}"
     );
 }
+
+/// Ruling (a): `clipd forget` marks each device it removed as forgotten, so an
+/// older introduction from another device cannot bring it back.
+#[test]
+fn forget_marks_the_removed_devices_forgotten() {
+    let home = std::env::temp_dir().join(format!("omnihand-cli-forgetmark-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let phone = iroh::SecretKey::from_bytes(&[7; 32]).public();
+    let laptop = iroh::SecretKey::from_bytes(&[8; 32]).public();
+    std::fs::write(
+        home.join("paired-devices.txt"),
+        format!("{phone} Phone\n{laptop} Laptop\n"),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_clipd"))
+        .args(["forget", "phone"])
+        .env("OMNIHAND_HOME", &home)
+        .output()
+        .expect("failed to run clipd");
+    assert!(out.status.success(), "{}", stderr(&out));
+    let trust = std::fs::read_to_string(home.join("trust")).unwrap_or_default();
+    assert!(trust.contains(&format!("{phone} forgotten")), "{trust}");
+    assert!(!trust.contains(&laptop.to_string()), "{trust}");
+    let paired = std::fs::read_to_string(home.join("paired-devices.txt")).unwrap();
+    assert!(!paired.contains(&phone.to_string()) && paired.contains("Laptop"));
+    let _ = std::fs::remove_dir_all(&home);
+}

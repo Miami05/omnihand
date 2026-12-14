@@ -260,25 +260,69 @@ pub(crate) fn receive(
 /// messages need it), so a crash before the mark is written never leaves it
 /// trusted. Then it is marked forgotten (an older introduction of it is
 /// ignored from now on) and its queued messages go.
-fn forget_here(dir: &Path, id: EndpointId) -> anyhow::Result<config::Paired> {
-    let before = config::Paired::update(dir, |l| {
+///
+/// Also `false` in the second value if `id` was not paired (it is marked all
+/// the same).
+pub(crate) fn forget_here(dir: &Path, id: EndpointId) -> anyhow::Result<(config::Paired, bool)> {
+    let (before, gone) = forget_matching(dir, &id.to_string(), Some(id))?;
+    Ok((before, !gone.is_empty()))
+}
+
+/// `clipd forget <code or name>`: forgets every paired device with that code
+/// or name (case-insensitive), like [`forget_here`], marking each one
+/// forgotten. Returns how many.
+pub fn forget_by_name(dir: &Path, who: &str) -> anyhow::Result<usize> {
+    Ok(forget_matching(dir, who, None)?.1.len())
+}
+
+/// Removes the devices matching `who` (and a pairing of them in flight),
+/// then marks them and `also` forgotten and drops their queued messages.
+/// Returns the paired list from before and the devices removed.
+fn forget_matching(
+    dir: &Path,
+    who: &str,
+    also: Option<EndpointId>,
+) -> anyhow::Result<(config::Paired, Vec<EndpointId>)> {
+    let (before, gone) = config::Paired::update(dir, |l| {
         let before = config::Paired {
             devices: l.devices.clone(),
-            pending: Vec::new(),
+            pending: l.pending.clone(),
         };
-        let changed = l.remove(&id.to_string()) > 0;
-        (before, changed)
+        l.remove(who);
+        let mut gone: Vec<EndpointId> = Vec::new();
+        let ids = before.devices.iter().map(|d| d.id);
+        for id in ids.chain(before.pending.iter().map(|p| p.id)) {
+            if !l.contains(&id) && !l.is_pending(&id) && !gone.contains(&id) {
+                gone.push(id);
+            }
+        }
+        let changed = !gone.is_empty();
+        ((before, gone), changed)
     })?;
+    let mut marked = gone.clone();
+    if let Some(id) = also
+        && !marked.contains(&id)
+    {
+        marked.push(id);
+    }
+    if marked.is_empty() {
+        return Ok((before, gone));
+    }
     config::Trust::update(dir, |t| {
-        t.remove(&id);
-        t.mark_forgotten(id);
+        for id in &marked {
+            t.remove(id);
+            t.mark_forgotten(*id);
+        }
         ((), true)
     })?;
     Outbox::update(dir, |o| {
-        let changed = o.drop_device(&id);
+        let mut changed = false;
+        for id in &marked {
+            changed |= o.drop_device(id);
+        }
         ((), changed)
     })?;
-    Ok(before)
+    Ok((before, gone))
 }
 
 /// Queues the introductions of `new` (which must be "my device"): `new` to
@@ -299,6 +343,10 @@ pub(crate) fn introduce(dir: &Path, new: EndpointId) -> anyhow::Result<usize> {
         .collect();
     if !peers.is_empty() {
         Outbox::update(dir, |o| {
+            // `new` passed "my device" again, so it was paired again on
+            // purpose: a forget of it still waiting for an offline device
+            // must not get there first and make that device ignore this.
+            o.entries.retain(|(_, m)| *m != MeshMsg::Forget { id: new });
             for p in &peers {
                 o.push(
                     p.id,
@@ -326,7 +374,9 @@ pub(crate) fn introduce(dir: &Path, new: EndpointId) -> anyhow::Result<usize> {
 /// forget of it for every other "my device". Returns how many.
 pub(crate) fn forget_everywhere(dir: &Path, id: EndpointId) -> anyhow::Result<usize> {
     // Who to tell is decided from the list as it was, before the forget.
-    let paired = forget_here(dir, id)?;
+    let (paired, _) = forget_here(dir, id)?;
+    // Known gap (accepted): a crash right here forgets `id` on this device
+    // but tells no other device; the user would have to forget it again.
     let trust = config::Trust::load(dir)?;
     let peers: Vec<EndpointId> = paired
         .devices
@@ -664,6 +714,53 @@ mod tests {
             &[(id(1), forget(5)), (id(2), forget(5))],
             "introductions of it and to it dropped, friends not told"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Fix I-1: forgotten everywhere while B was offline, then paired again
+    /// on purpose and introduced: the stale forget must not reach B first.
+    #[test]
+    fn a_new_introduction_cancels_a_queued_forget_of_the_same_device() {
+        let dir = scratch("reintroduce");
+        pair(&dir, 1, "B", DeviceTrust::mine());
+        pair(&dir, 5, "N", DeviceTrust::mine());
+        assert_eq!(forget_everywhere(&dir, id(5)).unwrap(), 1);
+        assert_eq!(Outbox::load(&dir).unwrap().entries(), &[(id(1), forget(5))]);
+        // A deliberate new pairing (it passes "my device" again).
+        config::Trust::update(&dir, |t| {
+            t.clear_forgotten(&id(5));
+            ((), true)
+        })
+        .unwrap();
+        pair(&dir, 5, "N", DeviceTrust::mine());
+        assert_eq!(introduce(&dir, id(5)).unwrap(), 1);
+        assert_eq!(
+            Outbox::load(&dir).unwrap().entries(),
+            &[(id(1), intro(5, "N")), (id(5), intro(1, "B"))],
+            "no forget of it left"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Ruling (a): `clipd forget <name>` marks every device it removed.
+    #[test]
+    fn forget_by_name_marks_every_removed_device() {
+        let dir = scratch("by-name");
+        pair(&dir, 1, "Phone", DeviceTrust::mine());
+        pair(&dir, 2, "phone", DeviceTrust::others());
+        pair(&dir, 3, "Laptop", DeviceTrust::mine());
+        Outbox::update(&dir, |o| {
+            o.push(id(3), intro(1, "Phone"));
+            ((), true)
+        })
+        .unwrap();
+        assert_eq!(forget_by_name(&dir, "PHONE").unwrap(), 2);
+        for n in [1, 2] {
+            assert!(!paired(&dir, n) && forgotten(&dir, n), "{n}");
+        }
+        assert!(paired(&dir, 3) && !forgotten(&dir, 3));
+        assert!(Outbox::load(&dir).unwrap().entries().is_empty());
+        assert_eq!(forget_by_name(&dir, "nobody").unwrap(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 
