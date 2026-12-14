@@ -193,16 +193,20 @@ pub fn passwords_line(s: &Status) -> Option<(String, bool)> {
     })
 }
 
-/// The notification for a password that was held back, naming why: the
-/// device's "Also receives my passwords" switch is off here, or the device
-/// itself does not accept passwords.
+/// The notification for a password that was held back, naming why: passwords
+/// are off on this device ("Send clipboard to"), the device's "Also receives
+/// my passwords" switch is off here, or the device itself does not accept
+/// passwords.
 pub fn held_back_text(s: &Status) -> String {
     let device = s.held_back_by.as_deref().unwrap_or("the other device");
     let switch_off_here = s
         .held_back_id
         .and_then(|id| s.devices.iter().find(|d| d.id == id))
         .is_some_and(|d| !d.passwords_allowed);
-    if switch_off_here {
+    if !s.passwords {
+        // "Send clipboard to" with a password while they are off here.
+        format!("Password not sent to {device}: \"Also sync passwords\" is off on this device")
+    } else if switch_off_here {
         format!("Password not sent: {device} may not receive passwords (its switch here is off)")
     } else {
         format!("Password not sent: {device} does not accept passwords")
@@ -616,6 +620,7 @@ mod tests {
     #[test]
     fn held_back_notice_names_the_device_and_is_rate_limited() {
         let mut s = running();
+        s.passwords = true;
         assert!(held_back_text(&s).contains("the other device"));
         s.held_back_by = Some("Mac".into());
         s.held_back_id = Some(id(1));
@@ -630,6 +635,12 @@ mod tests {
         assert_eq!(
             held_back_text(&s),
             "Password not sent: Mac may not receive passwords (its switch here is off)"
+        );
+        // The cause is this device's own "Also sync passwords".
+        s.passwords = false;
+        assert_eq!(
+            held_back_text(&s),
+            "Password not sent to Mac: \"Also sync passwords\" is off on this device"
         );
         let mut limit = RateLimit::new(NOTICE_GAP);
         let t0 = Instant::now();
@@ -646,6 +657,7 @@ mod tests {
         assert!(notices(&s, None, None).is_empty());
         s.refused_by = Some("Mac".into());
         s.held_back_by = Some("Mac".into());
+        s.passwords = true;
         let held = held_back_text(&s);
         let error = not_saved("passwords are off now, but the setting could not be saved");
         let n = notices(&s, Some(&error), Some(&held));
