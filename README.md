@@ -9,8 +9,7 @@ that could read what you copy.
 *Formerly **clipmesh**. Renamed in v0.1.1, because several other projects already use that name.*
 
 **Status: v0.2 alpha** (several devices at once is built for v0.3, not released yet). Text syncs
-between paired computers (Windows ↔ macOS). This is
-Phase 2 of a [16-phase roadmap](docs/superpowers/specs/2026-12-01-omnihand-design.md) toward full
+between paired computers (Windows ↔ macOS). This is Phase 2 of a [16-phase roadmap](docs/superpowers/specs/2026-12-01-omnihand-design.md) toward full
 continuity across Windows, macOS, iPhone and Android: files, then screens.
 
 ## Install
@@ -57,25 +56,25 @@ The next version (v0.3, not released yet) keeps **all** your paired devices in s
 time. There is no limit on the number of devices. It was tested with 10: all connected in about
 2.3 seconds, and one copy reached the other 9 in about 115 ms.
 
-- **My device or someone else's.** While pairing, each side is asked *Is <name> your device or
-  someone else's?* (`clipd pair --mine` / `--others` does the same). Your own devices get every
+- **My device or someone else's.** While pairing, each side is asked `Is <name> your device or
+  someone else's?` (`clipd pair --mine` / `--others` does the same). Your own devices get every
   copy automatically. **Someone else's device gets nothing automatically** until you switch it on.
 - **Two switches per device** in the window's device list: *Receives my copies automatically* and
   *Also receives my passwords*. Switching on passwords for someone else's device asks once:
-  "<name> will receive your passwords. Continue?" The switches only control what *this* device
+  `<name> will receive your passwords. Continue?` The switches only control what *this* device
   sends.
-- **Send clipboard to ▸ <device>** (tray menu, or **Send copy** in the window) sends the current
+- **Send clipboard to ▸ `<device>`** (tray menu, or **Send copy** in the window) sends the current
   copy once to one connected device, also to someone else's. A real password still needs that
   device's password switch.
 - **Pair once.** Pair a new device with any one of your devices and answer *My device*. omnihand
-  asks *Also connect <name> with your other devices: ...?* and introduces them, so ten devices need
+  asks `Also connect <name> with your other devices: ...?` and introduces them, so ten devices need
   nine pairings, not 45. Offline devices get the introduction when they next connect. Only devices
   marked "my device" can introduce others.
-- **Remove everywhere.** *Forget* asks *Also remove <name> from your other devices?* Yes shuts a
-  lost device out of all your devices at once. A device that got a "removed everywhere" message
+- **Remove everywhere.** *Forget* asks `Also remove <name> from your other devices?` Yes shuts a
+  lost device out of all your devices (offline ones as soon as they connect again). A device that got a "removed everywhere" message
   accepts that device again only after you pair with it directly; automatic introductions are
   blocked on purpose. A plain remove also stops old introductions from bringing the device back.
-- **Mixed versions.** A v0.2.0 device keeps syncing, but with only one device of the group at a time,
+- **Mixed versions.** A v0.2.0 device keeps syncing, but it syncs with only one newer device at a time (the others are turned away as busy),
   and introductions and remove-everywhere do not reach it. Update all your devices to use pair once.
 
 ## What omnihand treats as a password
