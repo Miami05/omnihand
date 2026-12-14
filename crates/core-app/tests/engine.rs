@@ -1578,3 +1578,86 @@ async fn an_old_device_that_says_busy_is_not_shown_connected() -> anyhow::Result
     stop(&[&a, &b]);
     Ok(())
 }
+
+/// 5.1: forgetting one device ends only its session; the others keep
+/// syncing. A password received from it is cleared at once, not after 30 s.
+#[tokio::test(flavor = "multi_thread")]
+async fn forgetting_one_device_ends_only_its_session_and_wipes_its_password() -> anyhow::Result<()>
+{
+    let mut devs = vec![dev("forget1-a")?, dev("forget1-b")?, dev("forget1-c")?];
+    write_mesh(&devs).await?;
+    for d in devs.iter_mut() {
+        assert!(wait_status(d, 30, |s| s.connected_count == 2).await);
+        d.handle.set_passwords(true)?;
+    }
+    let mut c = devs.pop().unwrap();
+    let b = devs.pop().unwrap();
+    let mut a = devs.pop().unwrap();
+    let (bid, cid) = (b.id, c.id);
+    // Both sides of A-B must know passwords are on before one moves.
+    let mut arrived = false;
+    for i in 0..20 {
+        let pw = format!("Test-Pass-123!{i}");
+        b.clip.copy_password(&pw);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if a.clip.text().as_deref() == Some(pw.as_str()) {
+            arrived = true;
+            break;
+        }
+    }
+    assert!(arrived, "B's password reaches A first");
+    let forgot = std::time::Instant::now();
+    assert!(a.handle.forget(bid)?);
+    let mut wiped = false;
+    while forgot.elapsed() < Duration::from_millis(2500) {
+        if a.clip.text().is_none() {
+            wiped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        wiped,
+        "A clears B's password with B's session, not after 30 s"
+    );
+    assert!(
+        wait_status(&mut a, 10, |s| s.connected_count == 1 && shows(s, cid)).await,
+        "only B's session ended"
+    );
+    c.clip.copy("c-still-syncs");
+    assert!(wait_clip(&a.clip, "c-still-syncs").await);
+    a.clip.copy("a-still-syncs");
+    assert!(wait_clip(&c.clip, "a-still-syncs").await);
+    let aid = a.id;
+    assert!(wait_status(&mut c, 5, |s| shows(s, aid)).await);
+    stop(&[&a, &b, &c]);
+    Ok(())
+}
+
+/// The paired list is read every second: a moment when it cannot be read
+/// (e.g. a virus scanner has it open) must not stop sync or end sessions.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_paired_list_does_not_stop_sync() -> anyhow::Result<()> {
+    let mut a = dev("unread-a")?;
+    let mut b = dev("unread-b")?;
+    write_pairing(&a, &b).await?;
+    assert!(connected(&mut a, &mut b).await);
+    let file = a.dir.join("paired-devices.txt");
+    let saved = std::fs::read(&file)?;
+    std::fs::remove_file(&file)?;
+    std::fs::create_dir_all(file.join("blocked"))?;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let s = a.handle.status();
+    assert!(
+        !matches!(s.phase, engine::Phase::Failed(_)),
+        "sync stopped: {:?}",
+        s.phase
+    );
+    assert!(shows(&s, b.id), "the session was ended");
+    std::fs::remove_dir_all(&file)?;
+    std::fs::write(&file, saved)?;
+    b.clip.copy("after-unreadable");
+    assert!(wait_clip(&a.clip, "after-unreadable").await);
+    stop(&[&a, &b]);
+    Ok(())
+}

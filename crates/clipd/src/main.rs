@@ -172,7 +172,8 @@ async fn devices() -> anyhow::Result<()> {
     }
     for d in engine::device_states(
         &list,
-        &config::Trust::load(&dir)?,
+        // Display only: an unreadable trust file shows the defaults.
+        &config::Trust::load(&dir).unwrap_or_default(),
         &engine::Live::new(),
         &seen,
     ) {

@@ -1260,9 +1260,11 @@ async fn serve(
         me: node.endpoint_id(),
         sessions: HashMap::new(),
         dialing: HashSet::new(),
+        dial_tasks: HashMap::new(),
         not_before: HashMap::new(),
         refused: Refused::default(),
-        paired: config::Paired::load(&shared.dir)?,
+        // Read again on the first round; unreadable now: nobody yet.
+        paired: config::Paired::load(&shared.dir).unwrap_or_default(),
     };
     let mut paired_rev = shared.paired_rev.subscribe();
     let mut seen_rev = *paired_rev.borrow_and_update();
@@ -1281,7 +1283,7 @@ async fn serve(
                     m.refused.clear();
                     shared.status.send_if_modified(|s| s.refused_by.take().is_some());
                 }
-                m.round(node, &mut opening).await?;
+                m.round(node, &mut opening).await;
             }
             // Paired list changed (a new device to dial): a round at once.
             _ = paired_rev.changed() => round.reset_immediately(),
@@ -1297,13 +1299,27 @@ async fn serve(
                     })
                 });
             }
-            Some(done) = opening.join_next(), if !opening.is_empty() => {
-                let Ok(done) = done else { continue };
+            Some(done) = opening.join_next_with_id(), if !opening.is_empty() => {
+                let done = match done {
+                    Ok((task, done)) => {
+                        m.dial_tasks.remove(&task);
+                        done
+                    }
+                    // A task that panicked: its device must not stay "being
+                    // dialled" for ever.
+                    Err(e) => {
+                        if let Some(id) = m.dial_tasks.remove(&e.id()) {
+                            m.dialing.remove(&id);
+                            m.not_before.insert(id, tokio::time::Instant::now() + REDIAL);
+                        }
+                        continue;
+                    }
+                };
                 match done {
                     Opening::Dialed(id, r) => {
                         m.dialing.remove(&id);
                         match r {
-                            Ok((tx, rx)) => m.start(tx, rx).await?,
+                            Ok((tx, rx)) => m.start(tx, rx).await,
                             // Refused while the dial was being set up: counted
                             // like a refusal during a session.
                             Err(e) if core_net::is_refusal(&e) => {
@@ -1315,7 +1331,7 @@ async fn serve(
                             }
                         }
                     }
-                    Opening::Accepted(Ok((tx, rx))) => m.start(tx, rx).await?,
+                    Opening::Accepted(Ok((tx, rx))) => m.start(tx, rx).await,
                     Opening::Accepted(Err(e)) => eprintln!("{}", printable(&format!("{e:#}"))),
                 }
             }
@@ -1349,6 +1365,8 @@ struct Manager<'a> {
     sessions: HashMap<EndpointId, Session>,
     /// Devices being dialled right now.
     dialing: HashSet<EndpointId>,
+    /// The dial tasks running, and whom each dials.
+    dial_tasks: HashMap<tokio::task::Id, EndpointId>,
     /// Not dialled before this moment (a failed dial, a session that ended).
     not_before: HashMap<EndpointId, tokio::time::Instant>,
     refused: Refused,
@@ -1367,14 +1385,15 @@ impl Manager<'_> {
 
     /// Re-reads the paired list, ends the sessions of devices no longer
     /// trusted, and dials every device that is due.
-    async fn round(
-        &mut self,
-        node: &Arc<Node>,
-        opening: &mut JoinSet<Opening>,
-    ) -> anyhow::Result<()> {
+    async fn round(&mut self, node: &Arc<Node>, opening: &mut JoinSet<Opening>) {
         // Re-read every time: a device removed with  clipd forget  (or newly
         // paired, or a pending line of a pairing in flight) counts at once.
-        self.paired = config::Paired::load(&self.shared.dir)?;
+        // Unreadable for a moment (e.g. a virus scanner has it open): not
+        // proof that a device was forgotten, so the last list stays.
+        match config::Paired::load(&self.shared.dir) {
+            Ok(p) => self.paired = p,
+            Err(e) => eprintln!("{e:#} - trying again in a moment"),
+        }
         let gone: Vec<EndpointId> = self
             .sessions
             .keys()
@@ -1411,22 +1430,30 @@ impl Manager<'_> {
         for id in due {
             self.dialing.insert(id);
             let node = node.clone();
-            opening.spawn(async move { Opening::Dialed(id, node.connect_clip(id).await) });
+            let task =
+                opening.spawn(async move { Opening::Dialed(id, node.connect_clip(id).await) });
+            self.dial_tasks.insert(task.id(), id);
         }
-        Ok(())
     }
 
     /// A connection is ready: it becomes the device's session (replacing an
     /// older one of the same device), if the device is still trusted.
-    async fn start(&mut self, tx: ClipTx, rx: ClipRx) -> anyhow::Result<()> {
+    async fn start(&mut self, tx: ClipTx, rx: ClipRx) {
         let peer = tx.peer_id();
         // Check again right before syncing: the device may have been forgotten
-        // while we were dialling it.
-        let now = config::Paired::load(&self.shared.dir)?;
-        if !now.trusts(&peer) {
+        // while we were dialling it. Unreadable: not trusted now (it tries
+        // again).
+        let trusted = match config::Paired::load(&self.shared.dir) {
+            Ok(now) => now.trusts(&peer).then_some(now),
+            Err(e) => {
+                eprintln!("{e:#} - not syncing with {peer} for now");
+                None
+            }
+        };
+        let Some(now) = trusted else {
             tx.close();
-            return Ok(());
-        }
+            return;
+        };
         let name = printable(&now.name(&peer));
         // Its switches as they are now (fail closed if they cannot be read).
         let trust = match config::Trust::load(&self.shared.dir) {
@@ -1448,7 +1475,7 @@ impl Manager<'_> {
             policy,
         };
         if self.links.send(up).await.is_err() {
-            bail!("the sync hub stopped");
+            return; // the hub stopped: so does sync, right after this
         }
         let session = Session {
             name: name.clone(),
@@ -1463,7 +1490,6 @@ impl Manager<'_> {
             // Connected again once the new connection answers.
             self.forget_live(&peer);
         }
-        Ok(())
     }
 
     /// A session's link ended by itself.

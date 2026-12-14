@@ -175,6 +175,13 @@ pub async fn run_hub<C: Clipboard>(
                 }
                 Some(LinkCmd::Down { peer }) => {
                     out.links.remove(&peer); // its writer closes the connection
+                    // A password received from that device must not stay
+                    // here once its session was ended on purpose (it was
+                    // forgotten, or is no longer trusted). One from another
+                    // device is left alone.
+                    if secret.as_ref().is_some_and(|s| s.from == peer) {
+                        secret = wipe(&mut clip, &mut guard, secret.take());
+                    }
                 }
                 Some(LinkCmd::SendTo { peer }) => send_to(&mut clip, peer, &guard, &out),
             },
@@ -188,7 +195,7 @@ pub async fn run_hub<C: Clipboard>(
                 Some(FromLink::Clip(..)) if now_ctl.paused => {
                     eprintln!("paused - ignored a clip from the other device");
                 }
-                Some(FromLink::Clip(_, _, got)) => {
+                Some(FromLink::Clip(from, _, got)) => {
                     if got.sensitive && !out.passwords() {
                         eprintln!(
                             "did not take a password from the other device - start sync with  \
@@ -213,7 +220,7 @@ pub async fn run_hub<C: Clipboard>(
                     }
                     // Whatever waited for a peer's answer is no longer on the clipboard.
                     out.waiting = None;
-                    apply_clip(&mut clip, &mut guard, &mut secret, got, opts.secret_ttl);
+                    apply_clip(&mut clip, &mut guard, &mut secret, from, got, opts.secret_ttl);
                 }
             },
             _ = tick.tick() => {
@@ -251,6 +258,7 @@ fn apply_clip<C: Clipboard>(
     clip: &mut C,
     guard: &mut LoopGuard,
     secret: &mut Option<Secret>,
+    from: EndpointId,
     got: Clip,
     secret_ttl: Duration,
 ) {
@@ -273,6 +281,7 @@ fn apply_clip<C: Clipboard>(
             guard.applied_remote(&landed);
             guard.set_token(clip.change_token());
             *secret = Some(Secret {
+                from,
                 until: Instant::now(),
                 hash: blake3::hash(landed.as_bytes()),
             });
@@ -287,6 +296,7 @@ fn apply_clip<C: Clipboard>(
     let token = clip.change_token();
     guard.set_token(token);
     *secret = got.sensitive.then(|| Secret {
+        from,
         until: Instant::now() + secret_ttl,
         hash: blake3::hash(now.as_bytes()),
     });
@@ -294,6 +304,8 @@ fn apply_clip<C: Clipboard>(
 
 /// A received password still on the clipboard, and when to clear it.
 struct Secret {
+    /// The device it came from.
+    from: EndpointId,
     until: Instant,
     hash: blake3::Hash,
 }
@@ -627,6 +639,7 @@ fn wipe<C: Clipboard>(
     let secret = secret?;
     let retry = |s: Secret| {
         Some(Secret {
+            from: s.from,
             until: Instant::now() + WIPE_RETRY,
             hash: s.hash,
         })
@@ -1740,6 +1753,42 @@ mod tests {
             .filter(|e| matches!(e, HubEvent::LinkEnded { .. }))
             .count();
         assert_eq!(ended, 0, "Down is not reported back");
+        rig.finish(vec![a, b]).await;
+    }
+
+    /// Ending a link on purpose clears a password received from that device
+    /// at once (not after the timer); one from another device stays.
+    #[tokio::test]
+    async fn down_wipes_only_that_peers_password() {
+        let rig = Rig::new(true).await;
+        let mut a = rig.link(ALL, Some(true), true).await;
+        let b = rig.link(ALL, Some(true), true).await;
+        rig.settle().await;
+        a.tx.send_clip(PASSWORD, true).await.unwrap();
+        let on_clip = |want: Option<&str>| {
+            let clip = rig.clip.clone();
+            let want = want.map(str::to_owned);
+            async move {
+                for _ in 0..60 {
+                    if clip.clone().get_text().unwrap() == want {
+                        return true;
+                    }
+                    tokio::time::sleep(POLL).await;
+                }
+                false
+            }
+        };
+        assert!(on_clip(Some(PASSWORD)).await, "A's password is applied");
+        rig.cmds.send(LinkCmd::Down { peer: b.id }).await.unwrap();
+        rig.settle().await;
+        assert_eq!(
+            rig.clip.clone().get_text().unwrap().as_deref(),
+            Some(PASSWORD),
+            "B never sent it: it stays"
+        );
+        rig.cmds.send(LinkCmd::Down { peer: a.id }).await.unwrap();
+        assert!(on_clip(None).await, "A's password is cleared with its link");
+        a.nothing(QUIET, "nothing sent back").await;
         rig.finish(vec![a, b]).await;
     }
 
