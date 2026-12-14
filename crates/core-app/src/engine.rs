@@ -1503,11 +1503,15 @@ async fn serve(
             // Paired list changed (a new device to dial): a round at once.
             _ = paired_rev.changed() => round.reset_immediately(),
             _ = look.tick() => {
-                // A device that just answered gets what waits for it at once.
-                for id in m.look() {
-                    m.mesh_due.remove(&id);
+                // A device that just answered gets what waits for it at once
+                // (otherwise the round looks, once a second).
+                let up = m.look();
+                if !up.is_empty() {
+                    for id in up {
+                        m.mesh_due.remove(&id);
+                    }
+                    m.deliver_due(&mut mesh_jobs);
                 }
-                m.deliver_due(&mut mesh_jobs);
             }
             conn = incoming.recv() => {
                 let Some(conn) = conn else { return Ok(()) };
