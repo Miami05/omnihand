@@ -1799,3 +1799,45 @@ async fn trust_survives_a_restart() -> anyhow::Result<()> {
     stop(&[&again]);
     Ok(())
 }
+
+/// 2g: switching a connected device toward private holds from the moment
+/// `set_trust` returns: no later automatic copy reaches it (the manager's
+/// periodic refresh must never put the old switches back).
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_to_private_leaves_no_window() -> anyhow::Result<()> {
+    let mut devs = vec![dev("priv-a")?, dev("priv-b")?];
+    write_pairing(&devs[0], &devs[1]).await?;
+    for d in devs.iter_mut() {
+        assert!(wait_status(d, 30, |s| s.connected_count == 1).await);
+    }
+    let b = devs.pop().unwrap();
+    let a = devs.pop().unwrap();
+    for round in 0..12 {
+        a.handle.set_trust(b.id, config::DeviceTrust::mine())?;
+        a.clip.copy(&format!("open-{round}"));
+        assert!(wait_clip(&b.clip, &format!("open-{round}")).await);
+        a.handle.set_trust(b.id, config::DeviceTrust::others())?;
+        for i in 0..4 {
+            a.clip.copy(&format!("closed-{round}-{i}"));
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            b.clip.writes_of(&format!("closed-{round}-0")),
+            0,
+            "round {round}"
+        );
+        assert!((0..4).all(|i| b.clip.writes_of(&format!("closed-{round}-{i}")) == 0));
+    }
+    // An unknown id is refused and not written.
+    let stranger = config::device_key(&fresh_dir("priv-stranger"))?.public();
+    assert!(
+        a.handle
+            .set_trust(stranger, config::DeviceTrust::mine())
+            .is_err()
+    );
+    let saved = std::fs::read_to_string(a.dir.join("trust")).unwrap_or_default();
+    assert!(!saved.contains(&stranger.to_string()), "nothing written");
+    stop(&[&a, &b]);
+    Ok(())
+}

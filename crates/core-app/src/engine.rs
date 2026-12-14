@@ -295,6 +295,10 @@ struct Shared {
     /// The way to the sync hub's links, once the engine runs one (see
     /// [`EngineHandle::set_trust`], [`EngineHandle::send_to`]).
     links: Mutex<Option<mpsc::Sender<LinkCmd>>>,
+    /// Held across "save a device's switches, then tell its link" and across
+    /// "read the saved switches, compare, tell the link", so an older policy
+    /// is never sent after a newer one.
+    trust_edit: Mutex<()>,
 }
 
 impl Shared {
@@ -420,6 +424,7 @@ where
         ignore_edit: Mutex::new(()),
         pause_gen: Mutex::new(0),
         links: Mutex::new(None),
+        trust_edit: Mutex::new(()),
     });
     let (cmd, cmd_rx) = mpsc::unbounded_channel();
     if let Some(ends) = timed {
@@ -629,6 +634,10 @@ impl EngineHandle {
     /// within a second.
     pub fn set_trust(&self, id: EndpointId, t: config::DeviceTrust) -> anyhow::Result<()> {
         let shared = self.shared();
+        if !config::Paired::load(&shared.dir)?.trusts(&id) {
+            bail!("that device is not paired");
+        }
+        let _edit = shared.trust_edit.lock().unwrap_or_else(|p| p.into_inner());
         config::Trust::update(&shared.dir, |trust| {
             trust.set(id, t);
             ((), true)
@@ -1498,6 +1507,11 @@ impl Manager<'_> {
     /// differs (the switch was set while the hub's queue was full, or the file
     /// was edited by hand). Unreadable: nothing changes.
     fn refresh_policies(&mut self) {
+        let _edit = self
+            .shared
+            .trust_edit
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let Ok(trust) = config::Trust::load(&self.shared.dir) else {
             return;
         };
