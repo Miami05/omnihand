@@ -40,7 +40,7 @@ use serde::Serialize;
 use status::{
     CONFIRM_TEXT, CONFIRM_TITLE, HELD_PAUSED_TEXT, NOTICE_GAP, RateLimit, SEND_HELD_LABEL,
     SKIPPED_TEXT, SUSPECT_NOTICE_GAP, StatusDto, exclude_label, exclude_offer, held_back_holds,
-    held_back_text, held_text, menu_text, merged_trust, notices, passwords_line, pause_label,
+    held_back_text, held_text, menu_text, notices, passwords_line, pause_label,
     shortcut_taken_text, state_label, tooltip,
 };
 use tauri::image::Image;
@@ -862,85 +862,98 @@ fn send_to(app: AppHandle, id: String) -> Result<(), String> {
     send_to_device(&app, &id)
 }
 
-/// Saves the one switch the user toggled (`auto` and/or `passwords`: `Some`),
-/// on top of the device's trust as it is NOW (the owner or the other switch
-/// may have changed while a question was open). Blocking: run it on a
+/// Saves the switch the user toggled (`auto` and/or `passwords`: `Some`). The
+/// engine merges it into the device's SAVED switches (the owner or the other
+/// switch may have changed since the window was drawn) and says when turning
+/// passwords on needs the user's confirmation first: then the question is
+/// asked, and only "Continue" saves (`confirmed`). Blocking: run it on a
 /// blocking thread.
 fn apply_trust(
     app: &AppHandle,
     key: iroh::EndpointId,
     auto: Option<bool>,
     passwords: Option<bool>,
+    confirmed: bool,
 ) {
     let state = app.state::<AppState>();
     if let Ok(h) = state.handle() {
-        let r = match h.status().devices.into_iter().find(|d| d.id == key) {
-            Some(cur) => h.set_trust(key, merged_trust(&cur, auto, passwords)),
-            None => Err(anyhow::anyhow!("unknown device")),
-        };
-        if let Err(e) = r {
-            eprintln!("{e:#}");
-            *lock(&state.save_error) = Some(format!("{e:#}"));
+        match h.update_trust(key, auto, passwords, confirmed) {
+            Ok(engine::TrustUpdate::Saved(_)) => {}
+            Ok(engine::TrustUpdate::NeedsConfirm) => ask_trust(app, &h, key, auto, passwords),
+            Err(e) => {
+                eprintln!("{e:#}");
+                *lock(&state.save_error) = Some(format!("{e:#}"));
+            }
         }
     }
     refresh(app);
 }
 
-/// The window's two switches for a device. Turning passwords on for a device
-/// that is not "my device" asks first (one question per device at a time);
-/// off never asks. The file work runs on a blocking thread.
-#[tauri::command]
-async fn set_trust(app: AppHandle, id: String, auto: bool, passwords: bool) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    let key = parse_id(&id)?;
-    let dev = state
-        .handle()?
+/// "<name> will receive your passwords. Continue?" (one question per device at
+/// a time). "Continue" saves the change with the confirmation; until then the
+/// window keeps showing the switch off.
+fn ask_trust(
+    app: &AppHandle,
+    h: &EngineHandle,
+    key: iroh::EndpointId,
+    auto: Option<bool>,
+    passwords: Option<bool>,
+) {
+    {
+        let state = app.state::<AppState>();
+        let mut asking = lock(&state.trust_asking);
+        if asking.contains(&key) {
+            return; // the question is open already
+        }
+        asking.push(key);
+    }
+    let name = h
         .status()
         .devices
         .into_iter()
         .find(|d| d.id == key)
-        .ok_or_else(|| "unknown device".to_owned())?;
-    // Only what the user changed is written.
-    let auto_change = (auto != dev.auto).then_some(auto);
-    let pw_change = (passwords != dev.passwords_allowed).then_some(passwords);
-    if pw_change == Some(true) && dev.owner != Owner::Mine {
-        {
-            let mut asking = lock(&state.trust_asking);
-            if asking.contains(&key) {
-                return Ok(()); // the question is open already
-            }
-            asking.push(key);
-        }
-        // Until confirmed, the window keeps showing the switch off.
-        refresh(&app);
-        app.dialog()
-            .message(format!(
-                "{} will receive your passwords. Continue?",
-                dev.name
-            ))
-            .title("Also receive passwords?")
-            .kind(MessageDialogKind::Warning)
-            .buttons(MessageDialogButtons::OkCancelCustom(
-                "Continue".to_owned(),
-                "Cancel".to_owned(),
-            ))
-            .show({
-                let app = app.clone();
-                move |yes| {
-                    lock(&app.state::<AppState>().trust_asking).retain(|k| *k != key);
-                    if yes {
-                        tauri::async_runtime::spawn_blocking(move || {
-                            apply_trust(&app, key, auto_change, pw_change);
-                        });
-                    } else {
-                        refresh(&app);
-                    }
+        .map_or_else(|| "This device".to_owned(), |d| d.name);
+    app.dialog()
+        .message(format!("{name} will receive your passwords. Continue?"))
+        .title("Also receive passwords?")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Continue".to_owned(),
+            "Cancel".to_owned(),
+        ))
+        .show({
+            let app = app.clone();
+            move |yes| {
+                lock(&app.state::<AppState>().trust_asking).retain(|k| *k != key);
+                if yes {
+                    tauri::async_runtime::spawn_blocking(move || {
+                        apply_trust(&app, key, auto, passwords, true);
+                    });
+                } else {
+                    refresh(&app);
                 }
-            });
+            }
+        });
+}
+
+/// The window's two switches for a device: `Some` for the one the user
+/// toggled. Turning passwords on for a device that is not "my device" asks
+/// first (decided by the engine on the saved switches, see [`apply_trust`]);
+/// off never asks. The file work runs on a blocking thread.
+#[tauri::command]
+async fn set_trust(
+    app: AppHandle,
+    id: String,
+    auto: Option<bool>,
+    passwords: Option<bool>,
+) -> Result<(), String> {
+    let key = parse_id(&id)?;
+    app.state::<AppState>().handle()?;
+    if auto.is_none() && passwords.is_none() {
         return Ok(());
     }
     let a = app.clone();
-    tauri::async_runtime::spawn_blocking(move || apply_trust(&a, key, auto_change, pw_change))
+    tauri::async_runtime::spawn_blocking(move || apply_trust(&a, key, auto, passwords, false))
         .await
         .map_err(|e| format!("{e}"))
 }

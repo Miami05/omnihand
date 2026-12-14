@@ -2293,3 +2293,139 @@ async fn a_plain_forget_marks_the_device_forgotten() -> anyhow::Result<()> {
     stop(&[&a, &b]);
     Ok(())
 }
+
+// ---- final review fixes ----
+
+/// Final review I-2: turning passwords on for a device that is not "my device"
+/// is refused until the user confirmed it; the merge reads the saved file.
+#[tokio::test(flavor = "multi_thread")]
+async fn passwords_for_someone_elses_device_need_a_confirmation() -> anyhow::Result<()> {
+    let a = dev("confirm-a")?;
+    let b = dev("confirm-b")?;
+    write_pairing(&a, &b).await?;
+    a.handle.set_trust(b.id, config::DeviceTrust::others())?;
+    let got = a.handle.update_trust(b.id, None, Some(true), false)?;
+    assert_eq!(got, engine::TrustUpdate::NeedsConfirm);
+    assert_eq!(
+        config::Trust::load(&a.dir)?.get(&b.id),
+        config::DeviceTrust::others(),
+        "nothing saved without the confirmation"
+    );
+    // Changed behind the app's back (another window): the merge keeps it.
+    config::Trust::update(&a.dir, |t| {
+        t.set(
+            b.id,
+            config::DeviceTrust {
+                owner: config::Owner::Others,
+                auto: true,
+                passwords: false,
+            },
+        );
+        ((), true)
+    })?;
+    let got = a.handle.update_trust(b.id, None, Some(true), true)?;
+    let want = config::DeviceTrust {
+        owner: config::Owner::Others,
+        auto: true,
+        passwords: true,
+    };
+    assert_eq!(got, engine::TrustUpdate::Saved(want));
+    assert_eq!(config::Trust::load(&a.dir)?.get(&b.id), want);
+    // My device: no question.
+    a.handle.set_trust(b.id, config::DeviceTrust::others())?;
+    a.handle.answer_owner(b.id, true)?;
+    a.handle.update_trust(b.id, None, Some(false), false)?;
+    let got = a.handle.update_trust(b.id, None, Some(true), false)?;
+    assert_eq!(got, engine::TrustUpdate::Saved(config::DeviceTrust::mine()));
+    stop(&[&a, &b]);
+    Ok(())
+}
+
+/// Final review I-2: an unasked device never gets switches on, through either
+/// call, and the hub follows the saved file even when it changed behind the
+/// handle.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unasked_device_stays_off_at_the_hub() -> anyhow::Result<()> {
+    let mut a = dev("unasked-hub-a")?;
+    let mut b = dev("unasked-hub-b")?;
+    pair(&a, &b).await?;
+    assert!(connected(&mut a, &mut b).await);
+    let on = config::DeviceTrust {
+        owner: config::Owner::Unasked,
+        auto: true,
+        passwords: true,
+    };
+    a.handle.set_trust(b.id, on)?;
+    assert_eq!(
+        a.handle.update_trust(b.id, Some(true), None, true)?,
+        engine::TrustUpdate::Saved(config::DeviceTrust::unasked())
+    );
+    assert_eq!(
+        shown_trust(&a, b.id),
+        Some((config::Owner::Unasked, false, false))
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    a.clip.copy("to-an-unasked-device");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(b.clip.writes_of("to-an-unasked-device"), 0);
+    stop(&[&a, &b]);
+    Ok(())
+}
+
+/// Final review I-2: the hub follows the saved switches, also when the file
+/// changed right after a call through the handle.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hub_follows_the_saved_switches_not_the_last_call() -> anyhow::Result<()> {
+    let mut a = dev("follow-file-a")?;
+    let mut b = dev("follow-file-b")?;
+    pair(&a, &b).await?;
+    assert!(connected(&mut a, &mut b).await);
+    // A friend with auto on, then the file is set back behind the handle:
+    // the hub must follow the file, not what the handle sent last.
+    a.handle.answer_owner(b.id, false)?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let friend = config::DeviceTrust {
+        owner: config::Owner::Others,
+        auto: true,
+        passwords: false,
+    };
+    a.handle.set_trust(b.id, friend)?;
+    config::Trust::update(&a.dir, |t| {
+        t.set(b.id, config::DeviceTrust::others());
+        ((), true)
+    })?;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    a.clip.copy("after-the-file-changed");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(b.clip.writes_of("after-the-file-changed"), 0);
+    stop(&[&a, &b]);
+    Ok(())
+}
+
+/// Final review I-2: an unreadable trust file shows every device as unasked
+/// (never as "my device" with both switches on).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_trust_file_shows_devices_as_unasked() -> anyhow::Result<()> {
+    let mut a = dev("trust-broken-a")?;
+    let mut b = dev("trust-broken-b")?;
+    write_pairing(&a, &b).await?;
+    a.handle.set_trust(b.id, config::DeviceTrust::others())?;
+    assert!(connected(&mut a, &mut b).await);
+    let path = a.dir.join("trust");
+    std::fs::remove_file(&path)?;
+    std::fs::create_dir_all(path.join("blocked"))?;
+    let bid = b.id;
+    assert!(
+        wait_status(&mut a, 15, |s| s.devices.iter().any(|d| d.id == bid
+            && d.owner == config::Owner::Unasked
+            && !d.auto
+            && !d.passwords_allowed))
+        .await,
+        "shown as unasked: {:?}",
+        shown_trust(&a, bid)
+    );
+    // Nothing can be saved on top of an unreadable file.
+    assert!(a.handle.update_trust(bid, Some(true), None, true).is_err());
+    stop(&[&a, &b]);
+    Ok(())
+}

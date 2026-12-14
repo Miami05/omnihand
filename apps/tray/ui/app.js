@@ -241,9 +241,10 @@ function deviceItem(d) {
   const unasked = d.owner === "unasked";
   switches.append(
     switchRow("Receives my copies automatically", d.auto, unasked, `sw:${d.id}`, (on) =>
-      invoke("set_trust", { id: d.id, auto: on, passwords: d.passwords_allowed })),
+      // Only the toggled switch: the app merges it into what is saved now.
+      invoke("set_trust", { id: d.id, auto: on, passwords: null })),
     switchRow("Also receives my passwords", d.passwords_allowed, unasked, `sw:${d.id}`, (on) =>
-      invoke("set_trust", { id: d.id, auto: d.auto, passwords: on })),
+      invoke("set_trust", { id: d.id, auto: null, passwords: on })),
   );
   li.append(switches);
   return li;

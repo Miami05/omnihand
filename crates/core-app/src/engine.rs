@@ -95,6 +95,25 @@ pub struct HeldSuspect {
     pub app: Option<String>,
 }
 
+/// An unanswered device is private: both switches off, whatever was asked.
+fn private_if_unasked(t: config::DeviceTrust) -> config::DeviceTrust {
+    if t.owner == config::Owner::Unasked {
+        config::DeviceTrust::unasked()
+    } else {
+        t
+    }
+}
+
+/// What [`EngineHandle::update_trust`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrustUpdate {
+    /// Saved and applied: the device's switches now.
+    Saved(config::DeviceTrust),
+    /// Nothing saved: passwords would go to a device that is not "my device".
+    /// Ask the user, then call again with `confirmed`.
+    NeedsConfirm,
+}
+
 /// How long "Pause 60 s" pauses.
 pub const SHORT_PAUSE: Duration = Duration::from_secs(60);
 
@@ -300,8 +319,11 @@ struct Shared {
     links: Mutex<Option<mpsc::Sender<LinkCmd>>>,
     /// Held across "save a device's switches, then tell its link" and across
     /// "read the saved switches, compare, tell the link", so an older policy
-    /// is never sent after a newer one.
-    trust_edit: Mutex<()>,
+    /// is never sent after a newer one. Holds the devices whose switches were
+    /// set through the handle since the session manager last looked: it gives
+    /// their links the saved switches again whatever it thinks the hub has
+    /// (the handle's own message may have raced a new link).
+    trust_edit: Mutex<HashSet<EndpointId>>,
     /// Held across every change of the user's set of devices that spans
     /// several files (introduce, forget, a received mesh batch), so two of
     /// them never interleave (e.g. an introduction bringing back a device
@@ -424,6 +446,31 @@ impl Shared {
 
     /// Ends the timed pause of generation `gen_`, if nothing changed the pause
     /// since (see [`Shared::pause_gen`]).
+    /// Tells a device's running link and the status about its switches just
+    /// saved. Call with [`Shared::trust_edit`] held (`touched`).
+    fn apply_trust(
+        &self,
+        touched: &mut HashSet<EndpointId>,
+        id: EndpointId,
+        t: config::DeviceTrust,
+    ) {
+        touched.insert(id);
+        self.link_cmd(LinkCmd::Policy {
+            peer: id,
+            policy: LinkPolicy {
+                auto: t.auto,
+                passwords: t.passwords,
+            },
+        });
+        self.status.send_modify(|s| {
+            for d in s.devices.iter_mut().filter(|d| d.id == id) {
+                d.owner = t.owner;
+                d.auto = t.auto;
+                d.passwords_allowed = t.passwords;
+            }
+        });
+    }
+
     fn end_timed_pause(&self, gen_: u64) {
         let mut current = self.pause_gen.lock().unwrap_or_else(|p| p.into_inner());
         if *current != gen_ || self.status.borrow().pause_ends.is_none() {
@@ -539,7 +586,7 @@ where
         ignore_edit: Mutex::new(()),
         pause_gen: Mutex::new(0),
         links: Mutex::new(None),
-        trust_edit: Mutex::new(()),
+        trust_edit: Mutex::new(HashSet::new()),
         mesh_edit: Mutex::new(()),
         flights: Arc::new(Flights::default()),
         introduced: Mutex::new(HashMap::new()),
@@ -802,7 +849,8 @@ impl EngineHandle {
 
     /// Saves a device's switches ("Receives my copies automatically", "Also
     /// receives my passwords", whose device it is) and applies them to its
-    /// running link at once. The status shows them right away. If the running
+    /// running link at once. The status shows them right away. An unasked
+    /// device always gets both switches off, whatever `t` says. If the running
     /// link could not be told (a full queue) the session manager does so
     /// within a second.
     pub fn set_trust(&self, id: EndpointId, t: config::DeviceTrust) -> anyhow::Result<()> {
@@ -810,27 +858,54 @@ impl EngineHandle {
         if !config::Paired::load(&shared.dir)?.trusts(&id) {
             bail!("that device is not paired");
         }
-        let _edit = shared.trust_edit.lock().unwrap_or_else(|p| p.into_inner());
+        let mut touched = shared.trust_edit.lock().unwrap_or_else(|p| p.into_inner());
+        let t = private_if_unasked(t);
         config::Trust::update(&shared.dir, |trust| {
             trust.set(id, t);
             ((), true)
         })
         .map_err(|e| e.context("the device's settings could not be saved"))?;
-        shared.link_cmd(LinkCmd::Policy {
-            peer: id,
-            policy: LinkPolicy {
-                auto: t.auto,
-                passwords: t.passwords,
-            },
-        });
-        shared.status.send_modify(|s| {
-            for d in s.devices.iter_mut().filter(|d| d.id == id) {
-                d.owner = t.owner;
-                d.auto = t.auto;
-                d.passwords_allowed = t.passwords;
-            }
-        });
+        shared.apply_trust(&mut touched, id, t);
         Ok(())
+    }
+
+    /// Changes one or both switches of a device (`Some`: the new value) on
+    /// top of what is SAVED for it now, never on top of a status the caller
+    /// read earlier (the owner or the other switch may have changed since).
+    /// Turning passwords on for a device that is not "my device" saves
+    /// nothing and returns [`TrustUpdate::NeedsConfirm`] unless `confirmed`:
+    /// the app asks the user, then calls again. An unasked device keeps both
+    /// switches off. Fails if the saved switches cannot be read.
+    pub fn update_trust(
+        &self,
+        id: EndpointId,
+        auto: Option<bool>,
+        passwords: Option<bool>,
+        confirmed: bool,
+    ) -> anyhow::Result<TrustUpdate> {
+        let shared = self.shared();
+        if !config::Paired::load(&shared.dir)?.trusts(&id) {
+            bail!("that device is not paired");
+        }
+        let mut touched = shared.trust_edit.lock().unwrap_or_else(|p| p.into_inner());
+        let r = config::Trust::update(&shared.dir, |trust| {
+            let cur = trust.get(&id);
+            let t = private_if_unasked(config::DeviceTrust {
+                owner: cur.owner,
+                auto: auto.unwrap_or(cur.auto),
+                passwords: passwords.unwrap_or(cur.passwords),
+            });
+            if t.passwords && !cur.passwords && t.owner != config::Owner::Mine && !confirmed {
+                return (TrustUpdate::NeedsConfirm, false);
+            }
+            trust.set(id, t);
+            (TrustUpdate::Saved(t), true)
+        })
+        .map_err(|e| e.context("the device's settings could not be saved"))?;
+        if let TrustUpdate::Saved(t) = r {
+            shared.apply_trust(&mut touched, id, t);
+        }
+        Ok(r)
     }
 
     /// The answer to "is this your device or someone else's?": `mine` turns
@@ -1457,8 +1532,15 @@ async fn track_devices(
     let mut discovery = nearby.has_changed().is_ok();
     loop {
         if let Ok(paired) = config::Paired::load(dir) {
-            // Display only: an unreadable trust file shows the defaults.
-            let trust = config::Trust::load(dir).unwrap_or_default();
+            // Display only. Unreadable: every device shows as unasked, as
+            // its link treats it (never as "my device" with both switches on).
+            let trust = config::Trust::load(dir).unwrap_or_else(|_| {
+                let mut t = config::Trust::default();
+                for d in &paired.devices {
+                    t.set(d.id, config::DeviceTrust::unasked());
+                }
+                t
+            });
             let seen = nearby.borrow_and_update().clone();
             let now = live.borrow_and_update().clone();
             status
@@ -1802,9 +1884,11 @@ impl Manager<'_> {
 
     /// Gives the hub the saved switches of every running link whose policy
     /// differs (the switch was set while the hub's queue was full, or the file
-    /// was edited by hand). Unreadable: nothing changes.
+    /// was edited by hand), and of every link whose switches were set through
+    /// the handle since the last look (what the handle sent may not be what
+    /// the hub has now). Unreadable: nothing changes.
     fn refresh_policies(&mut self) {
-        let _edit = self
+        let mut touched = self
             .shared
             .trust_edit
             .lock()
@@ -1818,7 +1902,7 @@ impl Manager<'_> {
                 auto: t.auto,
                 passwords: t.passwords,
             };
-            if policy != s.policy
+            if (policy != s.policy || touched.contains(peer))
                 && self
                     .links
                     .try_send(LinkCmd::Policy {
@@ -1828,8 +1912,13 @@ impl Manager<'_> {
                     .is_ok()
             {
                 s.policy = policy;
+                touched.remove(peer);
             }
         }
+        // No session: a link started later reads the file itself, and the
+        // comparison above catches one that read it before the change.
+        let sessions = &self.sessions;
+        touched.retain(|id| sessions.contains_key(id));
     }
 
     /// A connection is ready: it becomes the device's session (replacing an
