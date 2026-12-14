@@ -145,12 +145,21 @@ impl PairStore for FileStore {
             // would read as "my device"). Fails closed: on an error the pending
             // line stays and the device stays untrusted. A known device keeps
             // its line; a forgotten one starts over.
-            config::Trust::update(&self.dir, |t| {
+            let wrote = config::Trust::update(&self.dir, |t| {
                 t.set(peer.id, config::DeviceTrust::unasked());
                 t.clear_forgotten(&peer.id);
                 ((), true)
-            })
-            .map_err(|e| e.context("the new device's settings could not be saved"))?;
+            });
+            if let Err(e) = wrote {
+                // No open save exists for this attempt, so nothing else would
+                // take its pending line back: do it here.
+                if let Err(e2) = config::Paired::update(&self.dir, |list| {
+                    ((), list.drop_pending(&peer.id, generation))
+                }) {
+                    eprintln!("could not take back the pairing (it stays untrusted): {e2:#}");
+                }
+                return Err(e.context("the new device's settings could not be saved"));
+            }
         }
         *open.entry((peer.id, generation)).or_insert(0) += 1;
         Ok(generation)
@@ -185,10 +194,12 @@ impl PairStore for FileStore {
         });
         match undone {
             Ok(true) => {
-                let _ = config::Trust::update(&self.dir, |t| {
+                if let Err(e) = config::Trust::update(&self.dir, |t| {
                     t.remove(&peer.id);
                     ((), true)
-                });
+                }) {
+                    eprintln!("could not remove the new device's settings: {e:#}");
+                }
             }
             Ok(_) => {}
             // Fail closed: the pending line stays, the device is not trusted.
@@ -781,6 +792,33 @@ mod tests {
         s.keep(&new, n);
         assert!(list(&dir).trusts(&id(2)));
         assert_eq!(trust(2), config::DeviceTrust::unasked());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failed trust write must not leave a pending line behind: a retry
+    /// writes `unasked`, and the device is never trusted without a line.
+    #[test]
+    fn a_failed_trust_write_is_rolled_back_and_a_retry_writes_unasked() {
+        let dir = scratch("trustfail");
+        let s = FileStore::new(&dir);
+        let new = peer(5, "Phone");
+        // `trust` is a folder: reading it fails.
+        std::fs::create_dir_all(dir.join("trust")).unwrap();
+        assert!(s.save(&new).is_err());
+        let l = list(&dir);
+        assert!(!l.trusts(&id(5)) && !l.is_pending(&id(5)), "rolled back");
+        std::fs::remove_dir_all(dir.join("trust")).unwrap();
+        let n = s.save(&new).unwrap();
+        assert_eq!(
+            config::Trust::load(&dir).unwrap().get(&id(5)),
+            config::DeviceTrust::unasked()
+        );
+        s.keep(&new, n);
+        assert!(list(&dir).trusts(&id(5)));
+        assert_eq!(
+            config::Trust::load(&dir).unwrap().get(&id(5)),
+            config::DeviceTrust::unasked()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
