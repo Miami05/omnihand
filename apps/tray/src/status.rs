@@ -2,6 +2,7 @@
 
 use std::time::{Duration, Instant};
 
+use core_app::config::Owner;
 use core_app::engine::{DeviceState, PairingState, Phase, Status};
 use serde::Serialize;
 
@@ -30,6 +31,23 @@ pub struct DeviceDto {
     pub state: &'static str,
     /// Paired (can be forgotten), as opposed to merely seen nearby.
     pub paired: bool,
+    /// Syncing with us right now.
+    pub connected: bool,
+    /// "mine", "others" or "unasked".
+    pub owner: &'static str,
+    /// "Receives my copies automatically".
+    pub auto: bool,
+    /// "Also receives my passwords".
+    pub passwords_allowed: bool,
+}
+
+/// The words for an owner, as the window gets them.
+pub fn owner_label(o: Owner) -> &'static str {
+    match o {
+        Owner::Mine => "mine",
+        Owner::Others => "others",
+        Owner::Unasked => "unasked",
+    }
 }
 
 /// The status as the window gets it (event `status`, command `status`).
@@ -37,6 +55,11 @@ pub struct DeviceDto {
 pub struct StatusDto {
     pub connected: Option<String>,
     pub devices: Vec<DeviceDto>,
+    /// How many devices sync with us right now.
+    pub connected_count: usize,
+    /// Paired devices still asked "my device or someone else's?" (ids).
+    /// Derived from the status, so the question returns after a restart.
+    pub ask_owner: Vec<String>,
     pub paused: bool,
     pub passwords: bool,
     /// Whether the connected device accepts passwords; `None`: nobody
@@ -100,6 +123,9 @@ pub fn headline(s: &Status, start_error: Option<&str>) -> String {
     if s.paused {
         return "Paused".to_owned();
     }
+    if s.connected_count > 1 {
+        return format!("Syncing with {} devices", s.connected_count);
+    }
     match &s.connected {
         Some(name) => format!("Syncing with {name}"),
         None if s
@@ -111,6 +137,11 @@ pub fn headline(s: &Status, start_error: Option<&str>) -> String {
         }
         None => "No devices paired yet".to_owned(),
     }
+}
+
+/// The tray icon's tooltip.
+pub fn tooltip(s: &Status, start_error: Option<&str>) -> String {
+    format!("omnihand - {}", headline(s, start_error))
 }
 
 /// The password state in words, and whether it is a warning. `None` while
@@ -219,6 +250,11 @@ pub fn notices(s: &Status, save_error: Option<&str>, held_back: Option<&str>) ->
     if let Some(h) = held_back {
         out.push(h.to_owned());
     }
+    // The last thing another device changed here, e.g. "Tablet added
+    // (introduced by Laptop)"; stays until the engine replaces it.
+    if let Some(n) = &s.notice {
+        out.push(n.clone());
+    }
     out
 }
 
@@ -278,7 +314,18 @@ impl StatusDto {
                     name: d.name.clone(),
                     state: state_label(d.state),
                     paired: d.state != DeviceState::NearbyUnpaired,
+                    connected: d.connected,
+                    owner: owner_label(d.owner),
+                    auto: d.auto,
+                    passwords_allowed: d.passwords_allowed,
                 })
+                .collect(),
+            connected_count: s.connected_count,
+            ask_owner: s
+                .devices
+                .iter()
+                .filter(|d| d.state != DeviceState::NearbyUnpaired && d.owner == Owner::Unasked)
+                .map(|d| d.id.to_string())
                 .collect(),
             paused: s.paused,
             passwords: s.passwords,
@@ -314,7 +361,6 @@ pub fn menu_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_app::config::Owner;
     use core_app::engine::DeviceStatus;
 
     fn id(n: u8) -> iroh::EndpointId {
@@ -583,5 +629,84 @@ mod tests {
     fn shortcut_text_names_the_keys() {
         let t = shortcut_taken_text();
         assert!(t.starts_with("Shortcut ") && t.ends_with(" is used by another app"));
+    }
+
+    fn dev(n: u8, name: &str, connected: bool, owner: Owner) -> DeviceStatus {
+        DeviceStatus {
+            id: id(n),
+            name: name.into(),
+            state: if connected {
+                DeviceState::Connected
+            } else {
+                DeviceState::NotNearby
+            },
+            peer_passwords: None,
+            connected,
+            owner,
+            auto: owner == Owner::Mine,
+            passwords_allowed: false,
+        }
+    }
+
+    #[test]
+    fn tooltip_counts_devices() {
+        let mut s = running();
+        s.devices = vec![
+            dev(1, "Mac", true, Owner::Mine),
+            dev(2, "Tablet", true, Owner::Mine),
+        ];
+        s.connected = Some("Mac".into());
+        s.connected_count = 1;
+        assert_eq!(tooltip(&s, None), "omnihand - Syncing with Mac");
+        s.connected = None;
+        s.connected_count = 2;
+        assert_eq!(tooltip(&s, None), "omnihand - Syncing with 2 devices");
+        assert_eq!(headline(&s, None), "Syncing with 2 devices");
+        s.connected_count = 0;
+        assert_eq!(tooltip(&s, None), "omnihand - Waiting for your devices");
+    }
+
+    #[test]
+    fn dto_carries_switches_per_device() {
+        let mut s = running();
+        let mut tablet = dev(2, "Tablet", false, Owner::Others);
+        tablet.passwords_allowed = true;
+        s.devices = vec![dev(1, "Mac", true, Owner::Mine), tablet];
+        s.connected_count = 1;
+        s.notice = Some("Tablet added (introduced by Mac)".into());
+        let dto = StatusDto::new(&s, None, notices(&s, None, None), None);
+        assert!(dto.devices[0].connected && dto.devices[0].auto);
+        assert_eq!(dto.devices[0].owner, "mine");
+        assert!(!dto.devices[0].passwords_allowed);
+        assert!(!dto.devices[1].connected && !dto.devices[1].auto);
+        assert_eq!(dto.devices[1].owner, "others");
+        assert!(dto.devices[1].passwords_allowed);
+        assert_eq!(dto.connected_count, 1);
+        assert!(
+            dto.notices
+                .contains(&"Tablet added (introduced by Mac)".to_owned())
+        );
+    }
+
+    #[test]
+    fn unasked_device_shows_the_question() {
+        let mut s = running();
+        let mut unpaired = dev(3, "device 1a2b3c", false, Owner::Unasked);
+        unpaired.state = DeviceState::NearbyUnpaired;
+        s.devices = vec![
+            dev(1, "Mac", true, Owner::Mine),
+            dev(2, "Phone", true, Owner::Unasked),
+            unpaired,
+        ];
+        let dto = StatusDto::new(&s, None, Vec::new(), None);
+        // Only paired devices are asked, and derived from the status alone
+        // (so it comes back after an app restart).
+        assert_eq!(dto.ask_owner, vec![id(2).to_string()]);
+        s.devices[1].owner = Owner::Others;
+        assert!(
+            StatusDto::new(&s, None, Vec::new(), None)
+                .ask_owner
+                .is_empty()
+        );
     }
 }

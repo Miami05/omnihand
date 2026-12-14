@@ -36,3 +36,12 @@ details { margin-bottom: 10px; color: var(--muted); }
 .hint.warn { color: #bf8700; font-weight: 600; }
 .notices { list-style: none; margin: 0 0 8px; padding: 0; color: #bf8700; font-weight: 600; }
 .notices li { padding: 2px 0; overflow-wrap: anywhere; }
+.devices li.device { flex-wrap: wrap; }
+.devices .switches { flex-basis: 100%; display: flex; flex-direction: column; gap: 2px; padding-left: 4px; }
+.switch.small { font-size: 13px; }
+.devices .ask { flex-basis: 100%; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.questions .ask { border: 1px solid var(--accent); border-radius: 6px; padding: 8px 10px; margin-bottom: 8px; }
+.questions .ask p { margin: 0 0 8px; font-weight: 600; }
+.questions .ask button { margin-right: 8px; padding: 5px 12px; border-radius: 6px; border: 1px solid var(--line); background: none; color: inherit; cursor: pointer; }
+.questions .ask button.primary { background: var(--accent); color: #fff; border: 0; }
+.devices .ask button.primary { background: var(--accent); color: #fff; border: 0; }
