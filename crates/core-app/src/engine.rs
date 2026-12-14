@@ -45,6 +45,8 @@ pub struct Status {
     pub passwords_held_back: u64,
     /// The last device a password was held back for.
     pub held_back_by: Option<String>,
+    /// Its device key (to find it in [`Status::devices`]).
+    pub held_back_id: Option<EndpointId>,
     /// A paired device that refused us as unknown: it forgot this device, so
     /// the two must pair again. Not dialled for a while (see
     /// [`REFUSED_BACKOFF`]); cleared by a new pairing, a forget, or a session
@@ -1787,7 +1789,7 @@ async fn serve(
                 Some(HubEvent::Local(event)) => report_event(&shared.status, event, None),
                 Some(HubEvent::Sync(peer, event)) => {
                     let name = m.name(&peer);
-                    report_event(&shared.status, event, Some(name));
+                    report_event(&shared.status, event, Some((peer, name)));
                 }
             },
         }
@@ -2143,12 +2145,18 @@ async fn deliver_mesh(node: &Node, dir: &Path, peer: EndpointId) -> bool {
     }
 }
 
-/// Counts one hub event into the status; `peer` names the device it is about.
-fn report_event(status: &watch::Sender<Status>, event: SyncEvent, peer: Option<String>) {
+/// Counts one hub event into the status; `peer`: the device it is about
+/// (key, printable name).
+fn report_event(
+    status: &watch::Sender<Status>,
+    event: SyncEvent,
+    peer: Option<(EndpointId, String)>,
+) {
     match event {
         SyncEvent::PasswordHeldBack => status.send_modify(|s| {
             s.passwords_held_back = s.passwords_held_back.wrapping_add(1);
-            s.held_back_by = peer;
+            s.held_back_id = peer.as_ref().map(|(id, _)| *id);
+            s.held_back_by = peer.map(|(_, name)| name);
         }),
         SyncEvent::SuspectHeld { app } => status.send_modify(|s| {
             s.suspects_held = s.suspects_held.wrapping_add(1);

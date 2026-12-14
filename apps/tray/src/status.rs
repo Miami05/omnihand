@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use core_app::config::Owner;
-use core_app::engine::{DeviceState, PairingState, Phase, Status};
+use core_app::engine::{DeviceState, DeviceStatus, PairingState, Phase, Status};
 use serde::Serialize;
 
 /// Asked once before "Also sync passwords" is switched on.
@@ -146,17 +146,50 @@ pub fn tooltip(s: &Status, start_error: Option<&str>) -> String {
 
 /// The password state in words, and whether it is a warning. `None` while
 /// "Also sync passwords" is off here (the unticked checkbox says it all).
+/// Built from the device list, so it is right with any number of devices
+/// connected: which connected devices get passwords, and which of those
+/// allowed here have them off on their side (a warning).
 pub fn passwords_line(s: &Status) -> Option<(String, bool)> {
     if !s.passwords {
         return None;
     }
-    Some(match (&s.connected, s.peer_passwords) {
-        (Some(name), Some(true)) => (format!("Passwords: syncing with {name}"), false),
-        (Some(name), Some(false)) => (
-            format!("Passwords: on here, off on {name} - turn it on there too"),
-            true,
+    let connected: Vec<&DeviceStatus> = s.devices.iter().filter(|d| d.connected).collect();
+    if connected.is_empty() {
+        return Some(("Passwords: on here, no device connected".to_owned(), false));
+    }
+    let names = |want: &dyn Fn(&DeviceStatus) -> bool| {
+        connected
+            .iter()
+            .filter(|d| want(d))
+            .map(|d| core_app::printable(&d.name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let syncing = names(&|d| d.passwords_allowed && d.peer_passwords == Some(true));
+    let off_there = names(&|d| d.passwords_allowed && d.peer_passwords == Some(false));
+    let not_here = names(&|d| !d.passwords_allowed);
+    Some(match (syncing.is_empty(), off_there.is_empty()) {
+        (_, false) => {
+            let head = if syncing.is_empty() {
+                "Passwords: on here, ".to_owned()
+            } else {
+                format!("Passwords: syncing with {syncing}; ")
+            };
+            (
+                format!("{head}off on {off_there} - turn it on there too"),
+                true,
+            )
+        }
+        (false, true) => (format!("Passwords: syncing with {syncing}"), false),
+        // Nobody takes them: the ones not allowed here, or still unknown.
+        (true, true) if connected.iter().all(|d| !d.passwords_allowed) => (
+            format!(
+                "Passwords: on here, {not_here} {} not receive them",
+                if connected.len() == 1 { "does" } else { "do" }
+            ),
+            false,
         ),
-        _ => ("Passwords: on here, no device connected".to_owned(), false),
+        (true, true) => ("Passwords: on here".to_owned(), false),
     })
 }
 
@@ -258,10 +291,18 @@ pub fn notices(s: &Status, save_error: Option<&str>, held_back: Option<&str>) ->
     out
 }
 
-/// Whether a held-back notice still holds: passwords on here and the
-/// device not (yet) known to accept them.
+/// Whether a held-back notice still holds: passwords on here, and the device
+/// it names is still connected and still may not get them (its switch here
+/// is off, or it does not accept them).
 pub fn held_back_holds(s: &Status) -> bool {
-    s.passwords && s.peer_passwords != Some(true)
+    s.passwords
+        && s.held_back_id.is_some_and(|id| {
+            s.devices.iter().any(|d| {
+                d.id == id
+                    && d.connected
+                    && !(d.passwords_allowed && d.peer_passwords == Some(true))
+            })
+        })
 }
 
 /// Lets a notification through at most once per `gap`.
@@ -361,7 +402,6 @@ pub fn menu_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_app::engine::DeviceStatus;
 
     fn id(n: u8) -> iroh::EndpointId {
         iroh::SecretKey::from_bytes(&[n; 32]).public()
@@ -432,35 +472,124 @@ mod tests {
         assert_eq!(dto.pairing_detail.as_deref(), Some("Mac"));
     }
 
+    /// A connected device with "Also receives my passwords" on here, that
+    /// announced `accepts`.
+    fn pw_dev(n: u8, name: &str, accepts: Option<bool>) -> DeviceStatus {
+        let mut d = dev(n, name, true, Owner::Mine);
+        d.passwords_allowed = true;
+        d.peer_passwords = accepts;
+        d
+    }
+
     #[test]
-    fn password_line_follows_both_sides() {
+    fn password_line_with_nobody_connected() {
         let mut s = running();
-        // Off here: no line, whatever the other side says.
-        s.connected = Some("Mac".into());
-        s.peer_passwords = Some(true);
-        assert_eq!(passwords_line(&s), None);
+        s.devices = vec![dev(1, "Mac", false, Owner::Mine)];
+        assert_eq!(passwords_line(&s), None, "off here: no line");
         let dto = StatusDto::new(&s, None, Vec::new(), None);
         assert!(!dto.passwords && dto.passwords_line.is_none() && !dto.passwords_warn);
-        // On on both.
         s.passwords = true;
+        assert_eq!(
+            passwords_line(&s),
+            Some(("Passwords: on here, no device connected".to_owned(), false))
+        );
+    }
+
+    #[test]
+    fn password_line_with_one_connected() {
+        let mut s = running();
+        s.passwords = true;
+        s.devices = vec![
+            pw_dev(1, "Mac", Some(true)),
+            dev(2, "Tablet", false, Owner::Mine),
+        ];
+        s.connected_count = 1;
         assert_eq!(
             passwords_line(&s),
             Some(("Passwords: syncing with Mac".to_owned(), false))
         );
         // On here, off there: a warning naming the device.
-        s.peer_passwords = Some(false);
+        s.devices[0].peer_passwords = Some(false);
         let dto = StatusDto::new(&s, None, Vec::new(), None);
         assert_eq!(
             dto.passwords_line.as_deref(),
             Some("Passwords: on here, off on Mac - turn it on there too")
         );
         assert!(dto.passwords_warn);
-        assert_eq!(dto.peer_passwords, Some(false));
-        // Nobody connected: unknown, no warning.
-        s.connected = None;
-        s.peer_passwords = None;
-        let (text, warn) = passwords_line(&s).unwrap();
-        assert!(text.contains("no device connected") && !warn);
+        // Not allowed to receive them here: no warning about the device.
+        s.devices[0].passwords_allowed = false;
+        assert_eq!(
+            passwords_line(&s),
+            Some((
+                "Passwords: on here, Mac does not receive them".to_owned(),
+                false
+            ))
+        );
+    }
+
+    #[test]
+    fn password_line_with_three_connected() {
+        let mut s = running();
+        s.passwords = true;
+        let mut phone = pw_dev(3, "Phone", Some(true));
+        phone.passwords_allowed = false;
+        s.devices = vec![
+            pw_dev(1, "Mac", Some(true)),
+            pw_dev(2, "Tablet", Some(false)),
+            phone,
+        ];
+        s.connected_count = 3;
+        // The single-device fields are empty with several connected.
+        assert!(s.connected.is_none() && s.peer_passwords.is_none());
+        assert_eq!(
+            passwords_line(&s),
+            Some((
+                "Passwords: syncing with Mac; off on Tablet - turn it on there too".to_owned(),
+                true
+            ))
+        );
+        s.devices[1].peer_passwords = Some(true);
+        assert_eq!(
+            passwords_line(&s),
+            Some(("Passwords: syncing with Mac, Tablet".to_owned(), false))
+        );
+    }
+
+    #[test]
+    fn held_back_notice_follows_the_device_it_names() {
+        let mut s = running();
+        s.passwords = true;
+        s.held_back_id = Some(id(2));
+        s.held_back_by = Some("Tablet".into());
+        // Nobody connected: the notice is no longer about a live device.
+        s.devices = vec![
+            dev(1, "Mac", false, Owner::Mine),
+            dev(2, "Tablet", false, Owner::Mine),
+        ];
+        assert!(!held_back_holds(&s));
+        // One connected (the one it names), not accepting: holds.
+        s.devices[1] = pw_dev(2, "Tablet", Some(false));
+        s.connected_count = 1;
+        assert!(held_back_holds(&s));
+        // Its switch here off: still not allowed, holds.
+        s.devices[1].peer_passwords = Some(true);
+        s.devices[1].passwords_allowed = false;
+        assert!(held_back_holds(&s));
+        s.devices[1].passwords_allowed = true;
+        assert!(!held_back_holds(&s), "allowed on both sides now");
+        // Three connected: only the named device counts.
+        s.devices = vec![
+            pw_dev(1, "Mac", Some(true)),
+            pw_dev(2, "Tablet", Some(false)),
+            pw_dev(3, "Phone", Some(true)),
+        ];
+        s.connected_count = 3;
+        assert!(held_back_holds(&s));
+        s.devices[1].peer_passwords = Some(true);
+        assert!(!held_back_holds(&s));
+        s.devices[1].peer_passwords = Some(false);
+        s.passwords = false;
+        assert!(!held_back_holds(&s), "off here: nothing is held back");
     }
 
     #[test]
@@ -496,16 +625,6 @@ mod tests {
         assert_eq!(n[2], "Password not sent: Mac does not accept passwords");
         let dto = StatusDto::new(&s, None, n.clone(), None);
         assert_eq!(dto.notices, n);
-        // A held-back notice ends once passwords are off here or on there.
-        s.passwords = true;
-        s.peer_passwords = Some(false);
-        assert!(held_back_holds(&s));
-        s.peer_passwords = None;
-        assert!(held_back_holds(&s), "nobody connected: still not sent");
-        s.peer_passwords = Some(true);
-        assert!(!held_back_holds(&s));
-        s.passwords = false;
-        assert!(!held_back_holds(&s));
     }
 
     #[test]
