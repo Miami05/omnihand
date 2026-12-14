@@ -18,14 +18,14 @@ use core_clip::Clipboard;
 use core_clip::hub::{HubEvent, LinkCmd, LinkPolicy, run_hub};
 use core_clip::sync::{Control, DEFAULT_POLL, SyncEvent, SyncOptions};
 use core_crypto::pairing::{is_pin, new_pin};
-use core_net::{Accepted, CLIP_ALPN, ClipLink, ClipRx, ClipTx, Node, PAIR_ALPN, Paired};
+use core_net::{Accepted, CLIP_ALPN, ClipLink, ClipRx, ClipTx, MESH_ALPN, Node, PAIR_ALPN, Paired};
 use iroh::{EndpointAddr, EndpointId};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::clipboard::{IgnoreList, SystemClipboard};
 use crate::pair::{self, JoinTarget};
-use crate::{config, printable};
+use crate::{config, mesh, printable};
 
 /// What the engine is doing right now.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -83,6 +83,9 @@ pub struct Status {
     pub phase: Phase,
     /// The pairing in progress or just finished.
     pub pairing: PairingState,
+    /// The last thing another device changed here, to show once, e.g.
+    /// "Tablet added (introduced by Laptop)".
+    pub notice: Option<String>,
 }
 
 /// A held-back copy that looks like a password. Deliberately has no text.
@@ -299,6 +302,14 @@ struct Shared {
     /// "read the saved switches, compare, tell the link", so an older policy
     /// is never sent after a newer one.
     trust_edit: Mutex<()>,
+    /// Held across every change of the user's set of devices that spans
+    /// several files (introduce, forget, a received mesh batch), so two of
+    /// them never interleave (e.g. an introduction bringing back a device
+    /// forgotten at the same moment).
+    mesh_edit: Mutex<()>,
+    /// Bumped whenever messages are queued in the mesh outbox: the session
+    /// manager delivers to connected devices at once.
+    outbox_rev: watch::Sender<u64>,
 }
 
 impl Shared {
@@ -411,6 +422,7 @@ where
     });
     let (paired_rev, _) = watch::channel(0);
     let (live, _) = watch::channel(Live::new());
+    let (outbox_rev, _) = watch::channel(0);
     let store = Arc::new(pair::FileStore::new(&dir));
     let shared = Arc::new(Shared {
         dir,
@@ -425,6 +437,8 @@ where
         pause_gen: Mutex::new(0),
         links: Mutex::new(None),
         trust_edit: Mutex::new(()),
+        mesh_edit: Mutex::new(()),
+        outbox_rev,
     });
     let (cmd, cmd_rx) = mpsc::unbounded_channel();
     if let Some(ends) = timed {
@@ -617,14 +631,61 @@ impl EngineHandle {
     /// Removes a paired device: it can no longer connect, and a session with
     /// it ends within a few seconds. `false` if it was not paired.
     pub fn forget(&self, id: EndpointId) -> anyhow::Result<bool> {
-        let removed = config::Paired::update(&self.shared().dir, |list| {
+        let shared = self.shared();
+        let _edit = shared.mesh_edit.lock().unwrap_or_else(|p| p.into_inner());
+        let removed = config::Paired::update(&shared.dir, |list| {
             let n = list.remove(&id.to_string());
             (n > 0, n > 0)
         })?;
         if removed {
-            self.shared().paired_rev.send_modify(|r| *r += 1);
+            shared.paired_rev.send_modify(|r| *r += 1);
+        }
+        // Nothing waits for it, or about it, any more (not fatal: such
+        // messages are dropped before sending too).
+        if let Err(e) = mesh::Outbox::update(&shared.dir, |o| {
+            let changed = o.drop_device(&id);
+            ((), changed)
+        }) {
+            eprintln!("{e:#}");
         }
         Ok(removed)
+    }
+
+    /// "Also connect <new> with your other devices": `new` (a paired device
+    /// marked "my device") is introduced to every other "my device", and they
+    /// to it. Devices offline now get it when they next connect. Returns how
+    /// many devices it is introduced to. Fails if `new` is not "my device".
+    pub fn introduce(&self, new: EndpointId) -> anyhow::Result<usize> {
+        let shared = self.shared();
+        let n = {
+            let _edit = shared.mesh_edit.lock().unwrap_or_else(|p| p.into_inner());
+            mesh::introduce(&shared.dir, new)?
+        };
+        if n > 0 {
+            shared.outbox_rev.send_modify(|r| *r += 1);
+        }
+        Ok(n)
+    }
+
+    /// "Also remove <id> from your other devices": forgets `id` here (like
+    /// [`EngineHandle::forget`]: a session with it ends and a password from it
+    /// is wiped), marks it forgotten so an older introduction cannot bring it
+    /// back, drops every message waiting to or about it, and tells every
+    /// other "my device" to forget it too (offline ones when they next
+    /// connect). Returns how many devices are told.
+    pub fn forget_everywhere(&self, id: EndpointId) -> anyhow::Result<usize> {
+        let shared = self.shared();
+        let r = {
+            let _edit = shared.mesh_edit.lock().unwrap_or_else(|p| p.into_inner());
+            mesh::forget_everywhere(&shared.dir, id)
+        };
+        // Whatever part of it was done: the session manager looks again.
+        shared.paired_rev.send_modify(|r| *r += 1);
+        let n = r?;
+        if n > 0 {
+            shared.outbox_rev.send_modify(|r| *r += 1);
+        }
+        Ok(n)
     }
 
     /// Saves a device's switches ("Receives my copies automatically", "Also
@@ -837,6 +898,7 @@ async fn run<C: EngineClipboard, F: FnOnce() -> anyhow::Result<C>>(
         node.clone(),
         opts.sync.then_some(clip_in_tx),
         host_inbox.clone(),
+        shared.clone(),
     ));
     let mut pairing = Pairing::default();
 
@@ -921,14 +983,20 @@ const LINK_CMDS: usize = 64;
 /// (bounded) and hands each to whoever answers its protocol: sync, or the
 /// pairing in progress. Runs for the whole life of the engine, so pairing works
 /// during a live sync session too.
-async fn accept_loop(node: Arc<Node>, clips: Option<mpsc::Sender<Accepted>>, host: HostInbox) {
+async fn accept_loop(
+    node: Arc<Node>,
+    clips: Option<mpsc::Sender<Accepted>>,
+    host: HostInbox,
+    shared: Arc<Shared>,
+) {
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_HANDSHAKES));
+    let me = node.endpoint_id();
     while let Some(pending) = node.accept().await {
         // Too many handshakes at once: dropping it refuses the connection.
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue;
         };
-        let (clips, host) = (clips.clone(), host.clone());
+        let (clips, host, shared) = (clips.clone(), host.clone(), shared.clone());
         tokio::spawn(async move {
             let _slot = slot;
             let Ok(conn) = pending.accept().await else {
@@ -953,10 +1021,49 @@ async fn accept_loop(node: Arc<Node>, clips: Option<mpsc::Sender<Accepted>>, hos
                     }
                     None => conn.turn_away("no pairing code is shown"),
                 }
+            } else if conn.alpn() == MESH_ALPN {
+                receive_mesh(conn, &shared, me).await;
             } else {
                 conn.turn_away("not supported");
             }
         });
+    }
+}
+
+/// Takes a batch of mesh messages from one of my devices (anyone else is
+/// refused before anything is read), applies it, and only then confirms it.
+async fn receive_mesh(conn: Accepted, shared: &Shared, me: EndpointId) {
+    let dir = &shared.dir;
+    let r = conn
+        .mesh_msgs_then(
+            |id| mesh::my_device(dir, id),
+            |from, msgs| {
+                let applied = {
+                    let _edit = shared.mesh_edit.lock().unwrap_or_else(|p| p.into_inner());
+                    mesh::receive(dir, me, from, &msgs)
+                };
+                // Even a batch that failed half-way may have changed the list.
+                shared.paired_rev.send_modify(|r| *r += 1);
+                let applied = applied?;
+                let by = printable(&config::Paired::load(dir).unwrap_or_default().name(&from));
+                for a in &applied {
+                    match a {
+                        mesh::Applied::Added { name, .. } => {
+                            let notice = format!("{} added (introduced by {by})", printable(name));
+                            eprintln!("{notice}");
+                            shared.status.send_modify(|s| s.notice = Some(notice));
+                        }
+                        mesh::Applied::Forgot(id) => {
+                            eprintln!("{by} removed {id} from this device's paired devices");
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await;
+    if let Err(e) = r {
+        eprintln!("{}", printable(&format!("{e:#}")));
     }
 }
 
@@ -1346,7 +1453,14 @@ async fn serve(
         refused: Refused::default(),
         // Read again on the first round; unreadable now: nobody yet.
         paired: config::Paired::load(&shared.dir).unwrap_or_default(),
+        node: node.clone(),
+        delivering: HashSet::new(),
+        mesh_tasks: HashMap::new(),
+        mesh_due: HashMap::new(),
     };
+    let mut outbox_rev = shared.outbox_rev.subscribe();
+    // Mesh deliveries running, one per device at most: (device, it took them).
+    let mut mesh_jobs: JoinSet<(EndpointId, bool)> = JoinSet::new();
     let mut paired_rev = shared.paired_rev.subscribe();
     let mut seen_rev = *paired_rev.borrow_and_update();
     let mut opening: JoinSet<Opening> = JoinSet::new();
@@ -1365,10 +1479,36 @@ async fn serve(
                     shared.status.send_if_modified(|s| s.refused_by.take().is_some());
                 }
                 m.round(node, &mut opening).await;
+                m.deliver_due(&mut mesh_jobs);
+            }
+            // Messages were queued: try the connected devices at once.
+            _ = outbox_rev.changed() => {
+                m.mesh_due.clear();
+                m.deliver_due(&mut mesh_jobs);
+            }
+            Some(done) = mesh_jobs.join_next_with_id(), if !mesh_jobs.is_empty() => {
+                let (task, took) = match done {
+                    Ok((task, (_, took))) => (task, took),
+                    Err(e) => (e.id(), false),
+                };
+                if let Some(id) = m.mesh_tasks.remove(&task) {
+                    m.delivering.remove(&id);
+                    if took {
+                        // More may wait (a full batch, or queued meanwhile):
+                        // the next round looks.
+                        m.mesh_due.remove(&id);
+                    }
+                }
             }
             // Paired list changed (a new device to dial): a round at once.
             _ = paired_rev.changed() => round.reset_immediately(),
-            _ = look.tick() => m.look(),
+            _ = look.tick() => {
+                // A device that just answered gets what waits for it at once.
+                for id in m.look() {
+                    m.mesh_due.remove(&id);
+                }
+                m.deliver_due(&mut mesh_jobs);
+            }
             conn = incoming.recv() => {
                 let Some(conn) = conn else { return Ok(()) };
                 // The greeting may take a while: not in this loop.
@@ -1453,6 +1593,14 @@ struct Manager<'a> {
     refused: Refused,
     /// The paired list as last read.
     paired: config::Paired,
+    node: Arc<Node>,
+    /// Devices a mesh delivery runs for right now.
+    delivering: HashSet<EndpointId>,
+    /// The mesh delivery tasks running, and for whom.
+    mesh_tasks: HashMap<tokio::task::Id, EndpointId>,
+    /// No mesh delivery to this device before this moment (it failed, or
+    /// had nothing it could send).
+    mesh_due: HashMap<EndpointId, tokio::time::Instant>,
 }
 
 impl Manager<'_> {
@@ -1638,11 +1786,14 @@ impl Manager<'_> {
     }
 
     /// Looks at every session: a device that answered shows as connected,
-    /// with its password setting kept live.
-    fn look(&mut self) {
-        for s in self.sessions.values_mut() {
+    /// with its password setting kept live. Returns the devices that answered
+    /// just now.
+    fn look(&mut self) -> Vec<EndpointId> {
+        let mut now_up = Vec::new();
+        for (id, s) in self.sessions.iter_mut() {
             if !s.answered && s.link.answered() {
                 s.answered = true;
+                now_up.push(*id);
                 eprintln!("syncing with {} - copy something on either device", s.name);
             }
         }
@@ -1659,6 +1810,41 @@ impl Manager<'_> {
             }
             changed
         });
+        now_up
+    }
+
+    /// Starts a mesh delivery to every connected device that has messages
+    /// waiting, is due, and has no delivery running. Each runs as a task of
+    /// its own: a device that does not answer costs up to the mesh timeout,
+    /// never this loop.
+    fn deliver_due(&mut self, jobs: &mut JoinSet<(EndpointId, bool)>) {
+        let now = tokio::time::Instant::now();
+        let due: Vec<EndpointId> = self
+            .sessions
+            .iter()
+            .filter(|(id, s)| {
+                s.answered
+                    && !self.delivering.contains(*id)
+                    && self.mesh_due.get(*id).is_none_or(|t| *t <= now)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        let Ok(outbox) = mesh::Outbox::load(&self.shared.dir) else {
+            return; // unreadable for a moment: next round
+        };
+        for id in due {
+            if !outbox.entries().iter().any(|(to, _)| *to == id) {
+                continue;
+            }
+            self.mesh_due.insert(id, now + MESH_RETRY);
+            self.delivering.insert(id);
+            let (node, dir) = (self.node.clone(), self.shared.dir.clone());
+            let task = jobs.spawn(async move { (id, deliver_mesh(&node, &dir, id).await) });
+            self.mesh_tasks.insert(task.id(), id);
+        }
     }
 
     /// `id` is no longer shown as connected.
@@ -1666,6 +1852,43 @@ impl Manager<'_> {
         self.shared
             .live
             .send_if_modified(|live| live.remove(id).is_some());
+    }
+}
+
+/// How long a connected device that did not take its mesh messages (an older
+/// version without the mesh channel, or it refused) waits before the next try.
+const MESH_RETRY: Duration = Duration::from_secs(60);
+
+/// Sends `peer` its next batch of mesh messages; true if it took them (they
+/// are removed from the outbox). Anything else keeps them for a later try.
+async fn deliver_mesh(node: &Node, dir: &Path, peer: EndpointId) -> bool {
+    let batch = match mesh::next_batch(dir, &peer) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("{e:#} - mesh messages wait");
+            return false;
+        }
+    };
+    if batch.is_empty() {
+        return false;
+    }
+    if let Err(e) = node.send_mesh(peer, &batch).await {
+        eprintln!(
+            "{peer} did not take the news about your devices (tries again later): {}",
+            printable(&format!("{e:#}"))
+        );
+        return false;
+    }
+    match mesh::Outbox::update(dir, |o| {
+        let changed = o.remove_sent(&peer, &batch);
+        ((), changed)
+    }) {
+        Ok(()) => true,
+        Err(e) => {
+            // Sent again later: harmless, the peer applies a batch twice the same.
+            eprintln!("{e:#}");
+            false
+        }
     }
 }
 

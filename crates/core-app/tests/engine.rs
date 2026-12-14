@@ -1955,3 +1955,290 @@ async fn repairing_a_known_device_keeps_its_switches() -> anyhow::Result<()> {
     stop(&[&a, &b]);
     Ok(())
 }
+
+// ---- 2g Task 7: pair once, introductions and spread forgets ----
+
+/// Tells `a` and `b` where the other is (discovery is off in tests, and an
+/// introduction carries no address).
+async fn know_each_other(a: &Dev, b: &Dev) -> anyhow::Result<()> {
+    a.handle.add_addr(b.handle.endpoint_addr().await?);
+    b.handle.add_addr(a.handle.endpoint_addr().await?);
+    Ok(())
+}
+
+/// The device's mesh outbox as text ("" if there is none).
+fn outbox(d: &Dev) -> String {
+    std::fs::read_to_string(d.dir.join("mesh-outbox")).unwrap_or_default()
+}
+
+/// Waits (up to `secs`) until `ok` holds, checking every 100 ms.
+async fn eventually(secs: u64, ok: impl Fn() -> bool) -> bool {
+    let end = std::time::Instant::now() + Duration::from_secs(secs);
+    while std::time::Instant::now() < end {
+        if ok() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    ok()
+}
+
+fn paired_with(d: &Dev, id: EndpointId) -> bool {
+    config::Paired::load(&d.dir).unwrap().contains(&id)
+}
+
+fn forgot(d: &Dev, id: EndpointId) -> bool {
+    config::Trust::load(&d.dir).unwrap().is_forgotten(&id)
+}
+
+/// 2g 5.6: a new device paired with one of my devices is introduced to the
+/// others, and syncs with all of them directly.
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_once_joins_the_whole_group() -> anyhow::Result<()> {
+    let mut a = dev("intro-a")?;
+    let mut b = dev("intro-b")?;
+    let mut c = dev("intro-c")?;
+    let mut n = dev("intro-n")?;
+    write_pairing(&a, &b).await?;
+    write_pairing(&a, &c).await?;
+    assert!(wait_status(&mut a, 30, |s| s.connected_count == 2).await);
+    know_each_other(&n, &b).await?;
+    know_each_other(&n, &c).await?;
+    pair_mine(&a, &n).await?;
+    assert_eq!(a.handle.introduce(n.id)?, 2, "introduced to B and C");
+    let (aid, bid, cid, nid) = (a.id, b.id, c.id, n.id);
+    assert!(
+        wait_status(&mut n, 15, |s| shows(s, aid)
+            && shows(s, bid)
+            && shows(s, cid))
+        .await,
+        "N syncs with A, B and C"
+    );
+    assert!(wait_status(&mut b, 15, |s| shows(s, nid)).await);
+    assert!(wait_status(&mut c, 15, |s| shows(s, nid)).await);
+    for x in [&b, &c] {
+        assert_eq!(
+            config::Trust::load(&x.dir)?.get(&nid),
+            config::DeviceTrust::mine(),
+            "an introduced device is my device with both switches on"
+        );
+        assert_eq!(
+            x.handle.status().notice.as_deref(),
+            Some("intro-n added (introduced by intro-a)")
+        );
+    }
+    assert_eq!(
+        config::Trust::load(&n.dir)?.get(&bid),
+        config::DeviceTrust::mine()
+    );
+    assert!(
+        outbox(&a).trim().is_empty(),
+        "all delivered: {}",
+        outbox(&a)
+    );
+    n.clip.copy("from-n");
+    for x in [&a, &b, &c] {
+        assert!(
+            wait_clip(&x.clip, "from-n").await,
+            "{} gets N's copy",
+            x.name
+        );
+    }
+    stop(&[&a, &b, &c, &n]);
+    Ok(())
+}
+
+/// 2g 5.6: an introduction from a device marked "someone else's" is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_friend_cannot_introduce() -> anyhow::Result<()> {
+    let mut b = dev("friend-b")?;
+    let mut c = dev("friend-c")?;
+    let x = dev("friend-x")?;
+    write_pairing(&b, &c).await?;
+    b.handle.set_trust(c.id, config::DeviceTrust::others())?;
+    write_pairing(&c, &x).await?;
+    know_each_other(&b, &x).await?;
+    assert!(connected(&mut b, &mut c).await);
+    // On C, B and X are both "my device": C introduces X to B and B to X.
+    assert_eq!(c.handle.introduce(x.id)?, 1);
+    // Positive control: C's delivery runs (X, who trusts C, takes it).
+    let bid = b.id;
+    assert!(
+        eventually(15, || paired_with(&x, bid)).await,
+        "X accepts C's introduction"
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        !paired_with(&b, x.id),
+        "B refuses its friend's introduction"
+    );
+    assert_eq!(b.handle.status().notice, None);
+    assert!(
+        outbox(&c).contains(&bid.to_string()),
+        "refused, so still queued for B: {}",
+        outbox(&c)
+    );
+    stop(&[&b, &c, &x]);
+    Ok(())
+}
+
+/// 2g 5.6: a device that is offline gets the introduction when it is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_offline_device_is_introduced_when_it_comes_back() -> anyhow::Result<()> {
+    let mut a = dev("intro-off-a")?;
+    let b = dev("intro-off-b")?;
+    let c = dev("intro-off-c")?;
+    let mut n = dev("intro-off-n")?;
+    write_pairing(&a, &b).await?;
+    write_pairing(&a, &c).await?;
+    assert!(wait_status(&mut a, 30, |s| s.connected_count == 2).await);
+    let (cdir, cid, bid, nid) = (c.dir.clone(), c.id, b.id, n.id);
+    c.handle.stop().await.map_err(anyhow::Error::msg)?;
+    know_each_other(&n, &b).await?;
+    pair_mine(&a, &n).await?;
+    assert_eq!(a.handle.introduce(n.id)?, 2);
+    assert!(wait_status(&mut n, 15, |s| shows(s, bid)).await);
+    assert!(
+        outbox(&a).contains(&cid.to_string()),
+        "kept for C: {}",
+        outbox(&a)
+    );
+    let mut c2 = start_dev(cdir, options("intro-off-c"), TestClip::default())?;
+    know_each_other(&a, &c2).await?;
+    assert!(
+        eventually(30, || paired_with(&c2, nid)).await,
+        "A tells C about N once C is back"
+    );
+    assert_eq!(
+        config::Trust::load(&c2.dir)?.get(&nid),
+        config::DeviceTrust::mine()
+    );
+    // Only now can N find C (no discovery in tests). Earlier, C would turn N
+    // away as unknown, and twice in a row makes N wait REFUSED_BACKOFF.
+    know_each_other(&n, &c2).await?;
+    assert!(
+        wait_status(&mut c2, 30, |s| shows(s, nid)).await,
+        "C meets N once it is back"
+    );
+    assert!(wait_status(&mut n, 15, |s| shows(s, cid)).await);
+    assert!(outbox(&a).trim().is_empty(), "{}", outbox(&a));
+    stop(&[&a, &b, &c2, &n]);
+    Ok(())
+}
+
+/// 2g 5.6: forgetting a device on one of my devices shuts it out on all of
+/// them: they drop it and end their sessions with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn forgetting_spreads() -> anyhow::Result<()> {
+    let mut devs = vec![
+        dev("fspread-a")?,
+        dev("fspread-b")?,
+        dev("fspread-c")?,
+        dev("fspread-n")?,
+    ];
+    write_mesh(&devs).await?;
+    for d in devs.iter_mut() {
+        assert!(wait_status(d, 30, |s| s.connected_count == 3).await);
+    }
+    let n = devs.pop().unwrap();
+    let mut c = devs.pop().unwrap();
+    let mut b = devs.pop().unwrap();
+    let mut a = devs.pop().unwrap();
+    let nid = n.id;
+    assert_eq!(a.handle.forget_everywhere(nid)?, 2);
+    assert!(!paired_with(&a, nid) && forgot(&a, nid));
+    for x in [&mut a, &mut b, &mut c] {
+        assert!(
+            wait_status(x, 15, |s| s.connected_count == 2 && !shows(s, nid)).await,
+            "{} ends its session with N",
+            x.name
+        );
+    }
+    for x in [&b, &c] {
+        assert!(!paired_with(x, nid), "{} dropped N", x.name);
+        assert!(forgot(x, nid), "{} marked N forgotten", x.name);
+    }
+    // N still has them paired, but cannot get back in.
+    n.clip.copy("from-the-stolen-one");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for x in [&a, &b, &c] {
+        assert!(!shows(&x.handle.status(), nid), "{} let N back", x.name);
+        assert_eq!(x.clip.writes_of("from-the-stolen-one"), 0);
+    }
+    stop(&[&a, &b, &c, &n]);
+    Ok(())
+}
+
+/// 2g 5.6 (review focus 3): a forget drops the introductions of that device
+/// still waiting for an offline peer; the peer gets the forget instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forget_cancels_pending_introductions() -> anyhow::Result<()> {
+    let mut a = dev("fcancel-a")?;
+    let b = dev("fcancel-b")?;
+    let n = dev("fcancel-n")?;
+    write_pairing(&a, &b).await?;
+    assert!(wait_status(&mut a, 30, |s| s.connected_count == 1).await);
+    let (bdir, bid, nid) = (b.dir.clone(), b.id, n.id);
+    b.handle.stop().await.map_err(anyhow::Error::msg)?;
+    pair_mine(&a, &n).await?;
+    assert_eq!(a.handle.introduce(nid)?, 1);
+    assert!(
+        outbox(&a).contains(&format!("{bid} i {nid}")),
+        "{}",
+        outbox(&a)
+    );
+    assert_eq!(a.handle.forget_everywhere(nid)?, 1);
+    let queued = outbox(&a);
+    assert!(!queued.contains(" i "), "no introduction left: {queued}");
+    assert!(
+        !queued.contains(&format!("{nid} ")),
+        "nothing for N: {queued}"
+    );
+    assert!(queued.contains(&format!("{bid} f {nid}")), "{queued}");
+    let b2 = start_dev(bdir, options("fcancel-b"), TestClip::default())?;
+    know_each_other(&a, &b2).await?;
+    know_each_other(&n, &b2).await?;
+    assert!(
+        eventually(30, || outbox(&a).trim().is_empty()).await,
+        "the forget is delivered: {}",
+        outbox(&a)
+    );
+    assert!(!paired_with(&b2, nid), "B never meets N");
+    assert!(forgot(&b2, nid));
+    stop(&[&a, &b2, &n]);
+    Ok(())
+}
+
+/// 2g 5.6: a forget beats an introduction; only a new pairing of the two
+/// devices themselves brings the forgotten device back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_device_is_not_reintroduced() -> anyhow::Result<()> {
+    let mut a = dev("reintro-a")?;
+    let mut b = dev("reintro-b")?;
+    let mut n = dev("reintro-n")?;
+    write_pairing(&a, &b).await?;
+    assert!(connected(&mut a, &mut b).await);
+    let (bid, nid) = (b.id, n.id);
+    // B forgot N on purpose earlier.
+    config::Trust::update(&b.dir, |t| {
+        t.mark_forgotten(nid);
+        ((), true)
+    })?;
+    know_each_other(&n, &b).await?;
+    pair_mine(&a, &n).await?;
+    assert_eq!(a.handle.introduce(nid)?, 1);
+    assert!(
+        eventually(15, || !outbox(&a).contains(&bid.to_string())).await,
+        "B took the message: {}",
+        outbox(&a)
+    );
+    assert!(!paired_with(&b, nid), "the old forget wins");
+    assert!(forgot(&b, nid));
+    assert_eq!(b.handle.status().notice, None);
+    // A direct new pairing works and clears the mark.
+    pair_mine(&b, &n).await?;
+    assert!(paired_with(&b, nid) && !forgot(&b, nid));
+    assert!(connected(&mut b, &mut n).await);
+    stop(&[&a, &b, &n]);
+    Ok(())
+}

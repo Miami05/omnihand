@@ -83,10 +83,19 @@ pub enum JoinTarget {
 pub(crate) struct FileStore {
     dir: PathBuf,
     /// Per device and generation: saves neither kept nor taken back yet.
-    open: Mutex<HashMap<(EndpointId, u64), usize>>,
+    open: Mutex<HashMap<(EndpointId, u64), OpenSaves>>,
     /// The next new generation. Starts from the clock, so it does not repeat
     /// a generation left on disk by an earlier run.
     next: AtomicU64,
+}
+
+/// The saves of one device and generation not kept or taken back yet.
+#[derive(Default)]
+struct OpenSaves {
+    saves: usize,
+    /// The device was forgotten before the first of them cleared the mark:
+    /// taking them all back marks it again.
+    forgotten: bool,
 }
 
 impl FileStore {
@@ -102,19 +111,21 @@ impl FileStore {
         }
     }
 
-    /// Ends one open save; true if another one of the same device and
-    /// generation is still open.
+    /// Ends one open save: `None` if there is none with this key; else
+    /// whether another one of the same device and generation is still open,
+    /// and whether the device was forgotten before the first of them.
     fn close_one(
-        open: &mut HashMap<(EndpointId, u64), usize>,
+        open: &mut HashMap<(EndpointId, u64), OpenSaves>,
         key: (EndpointId, u64),
-    ) -> Option<bool> {
-        let n = open.get_mut(&key)?;
-        *n -= 1;
-        if *n == 0 {
+    ) -> Option<(bool, bool)> {
+        let o = open.get_mut(&key)?;
+        o.saves -= 1;
+        let forgotten = o.forgotten;
+        if o.saves == 0 {
             open.remove(&key);
-            Some(false)
+            Some((false, forgotten))
         } else {
-            Some(true)
+            Some((true, forgotten))
         }
     }
 
@@ -138,6 +149,7 @@ impl PairStore for FileStore {
             let known = list.contains(&peer.id);
             ((list.set_pending(peer.id, &peer.name, fresh), known), true)
         })?;
+        let mut was_forgotten = false;
         if !known {
             // A new device starts private, and is asked whose it is. Written
             // now, while the pending line keeps it untrusted, so there is never
@@ -146,28 +158,36 @@ impl PairStore for FileStore {
             // line stays and the device stays untrusted. A known device keeps
             // its line; a forgotten one starts over.
             let wrote = config::Trust::update(&self.dir, |t| {
+                let was = t.is_forgotten(&peer.id);
                 t.set(peer.id, config::DeviceTrust::unasked());
                 t.clear_forgotten(&peer.id);
-                ((), true)
+                (was, true)
             });
-            if let Err(e) = wrote {
-                // No open save exists for this attempt, so nothing else would
-                // take its pending line back: do it here.
-                if let Err(e2) = config::Paired::update(&self.dir, |list| {
-                    ((), list.drop_pending(&peer.id, generation))
-                }) {
-                    eprintln!("could not take back the pairing (it stays untrusted): {e2:#}");
+            match wrote {
+                Ok(was) => was_forgotten = was,
+                Err(e) => {
+                    // No open save exists for this attempt, so nothing else
+                    // would take its pending line back: do it here.
+                    if let Err(e2) = config::Paired::update(&self.dir, |list| {
+                        ((), list.drop_pending(&peer.id, generation))
+                    }) {
+                        eprintln!("could not take back the pairing (it stays untrusted): {e2:#}");
+                    }
+                    return Err(e.context("the new device's settings could not be saved"));
                 }
-                return Err(e.context("the new device's settings could not be saved"));
             }
         }
-        *open.entry((peer.id, generation)).or_insert(0) += 1;
+        let o = open.entry((peer.id, generation)).or_default();
+        o.saves += 1;
+        // Only the first save of a generation can see the mark (it clears
+        // it), so a later one never overwrites what it saw.
+        o.forgotten |= was_forgotten;
         Ok(generation)
     }
 
     fn keep(&self, peer: &Paired, generation: Receipt) {
         let mut open = self.lock();
-        let Some(still_open) = Self::close_one(&mut open, (peer.id, generation)) else {
+        let Some((still_open, _)) = Self::close_one(&mut open, (peer.id, generation)) else {
             return; // no open save with this receipt
         };
         let kept = config::Paired::update(&self.dir, |list| {
@@ -182,11 +202,11 @@ impl PairStore for FileStore {
 
     fn undo(&self, peer: &Paired, generation: Receipt) {
         let mut open = self.lock();
-        match Self::close_one(&mut open, (peer.id, generation)) {
-            None => return,       // no open save with this receipt
-            Some(true) => return, // another attempt's save still stands
-            Some(false) => {}
-        }
+        let forgotten = match Self::close_one(&mut open, (peer.id, generation)) {
+            None => return,            // no open save with this receipt
+            Some((true, _)) => return, // another attempt's save still stands
+            Some((false, forgotten)) => forgotten,
+        };
         let undone = config::Paired::update(&self.dir, |list| {
             let changed = list.drop_pending(&peer.id, generation);
             // A device that was never confirmed leaves nothing behind.
@@ -194,8 +214,13 @@ impl PairStore for FileStore {
         });
         match undone {
             Ok(true) => {
+                // A device forgotten before this attempt is forgotten again,
+                // so an old introduction of it is still ignored.
                 if let Err(e) = config::Trust::update(&self.dir, |t| {
                     t.remove(&peer.id);
+                    if forgotten {
+                        t.mark_forgotten(peer.id);
+                    }
                     ((), true)
                 }) {
                     eprintln!("could not remove the new device's settings: {e:#}");
@@ -209,7 +234,7 @@ impl PairStore for FileStore {
 }
 
 impl FileStore {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(EndpointId, u64), usize>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(EndpointId, u64), OpenSaves>> {
         self.open.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
@@ -787,11 +812,54 @@ mod tests {
         assert!(!config::Trust::load(&dir).unwrap().is_forgotten(&id(2)));
         s.undo(&new, n);
         let text = std::fs::read_to_string(dir.join("trust")).unwrap();
-        assert!(!text.contains(&id(2).to_string()), "{text}");
+        // It was forgotten before this failed attempt: it is again, with no
+        // switches left behind.
+        assert!(!text.contains(&format!("{} owner=", id(2))), "{text}");
+        assert!(config::Trust::load(&dir).unwrap().is_forgotten(&id(2)));
         let n = s.save(&new).unwrap();
         s.keep(&new, n);
         assert!(list(&dir).trusts(&id(2)));
         assert_eq!(trust(2), config::DeviceTrust::unasked());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failed or cancelled re-pair of a forgotten device leaves it
+    /// forgotten (so an old introduction of it is still ignored); a kept one
+    /// clears the mark. Overlapping attempts: the first one saw the mark.
+    #[test]
+    fn a_failed_repair_of_a_forgotten_device_stays_forgotten() {
+        let dir = scratch("forgotten-undo");
+        let forgotten = || config::Trust::load(&dir).unwrap().is_forgotten(&id(3));
+        config::Trust::update(&dir, |t| {
+            t.mark_forgotten(id(3));
+            ((), true)
+        })
+        .unwrap();
+        let s = FileStore::new(&dir);
+        let p = peer(3, "Stolen laptop");
+        let r = s.save(&p).unwrap();
+        assert!(!forgotten(), "a pairing in flight starts over");
+        s.undo(&p, r);
+        assert!(forgotten(), "taken back: forgotten again");
+        // Two overlapping attempts: the second save no longer sees the mark.
+        let r1 = s.save(&p).unwrap();
+        let r2 = s.save(&p).unwrap();
+        assert_eq!(r1, r2);
+        s.undo(&p, r2);
+        assert!(!forgotten(), "the other attempt still stands");
+        s.undo(&p, r1);
+        assert!(forgotten(), "both taken back: forgotten again");
+        // Kept: the new pairing wins.
+        let r = s.save(&p).unwrap();
+        s.keep(&p, r);
+        assert!(!forgotten());
+        assert!(list(&dir).trusts(&id(3)));
+        // A device never forgotten leaves nothing behind when taken back.
+        let q = peer(4, "Phone");
+        let r = s.save(&q).unwrap();
+        s.undo(&q, r);
+        let text = std::fs::read_to_string(dir.join("trust")).unwrap();
+        assert!(!text.contains(&id(4).to_string()), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

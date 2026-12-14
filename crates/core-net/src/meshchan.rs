@@ -123,6 +123,25 @@ impl Accepted {
         self,
         allowed: impl Fn(&EndpointId) -> bool,
     ) -> anyhow::Result<(EndpointId, Vec<MeshMsg>)> {
+        let mut got = Vec::new();
+        let peer = self
+            .mesh_msgs_then(allowed, |_, msgs| {
+                got = msgs;
+                Ok(())
+            })
+            .await?;
+        Ok((peer, got))
+    }
+
+    /// Like [`Accepted::mesh_msgs`], but hands the batch to `apply` first and
+    /// answers `ok` only once it succeeded: a sender that saw `ok` knows the
+    /// messages took effect (and were saved, if `apply` saves them). If
+    /// `apply` fails, the sender sees an error and keeps them for later.
+    pub async fn mesh_msgs_then(
+        self,
+        allowed: impl Fn(&EndpointId) -> bool,
+        apply: impl FnOnce(EndpointId, Vec<MeshMsg>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<EndpointId> {
         let conn = self.conn;
         timeout(PAIR_TIMEOUT, async {
             if conn.alpn() != MESH_ALPN {
@@ -142,13 +161,17 @@ impl Accepted {
                 }
                 msgs.push(MeshMsg::parse(&frame)?);
             }
+            if let Err(e) = apply(peer, msgs) {
+                conn.close(VarInt::from_u32(CLOSE_ERROR), b"could not apply");
+                return Err(e);
+            }
             send.write_all(&frame::encode(OK)?)
                 .await
                 .context("could not confirm")?;
             let _ = send.finish();
             // The sender closes once it read `ok`; wait so our close does not cut it off.
             let _ = timeout(std::time::Duration::from_secs(5), conn.closed()).await;
-            anyhow::Ok((peer, msgs))
+            anyhow::Ok(peer)
         })
         .await
         .map_err(|_| anyhow!("mesh exchange timed out after {PAIR_TIMEOUT:?}"))?
@@ -243,6 +266,25 @@ mod tests {
         assert!(r.is_err());
         eprintln!("mismatch failed after {:?}", started.elapsed());
         accept_loop.abort();
+    }
+
+    #[tokio::test]
+    async fn a_batch_that_cannot_be_applied_is_not_confirmed() {
+        let (a, b) = pair_of_nodes().await;
+        let b_id = b.endpoint_id();
+        let sender =
+            tokio::spawn(async move { a.send_mesh(b_id, &[MeshMsg::Forget { id: id(6) }]).await });
+        let pending = tokio::time::timeout(LIMIT, b.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let accepted = pending.accept().await.unwrap();
+        let r = accepted
+            .mesh_msgs_then(|_| true, |_, _| Err(anyhow!("disk full")))
+            .await;
+        assert!(r.is_err());
+        let err = sender.await.unwrap().unwrap_err();
+        assert!(!is_refusal(&err), "an error, not a refusal: {err:#}");
     }
 
     #[tokio::test]

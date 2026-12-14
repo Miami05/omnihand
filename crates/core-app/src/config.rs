@@ -75,7 +75,7 @@ pub fn device_key(dir: &Path) -> anyhow::Result<SecretKey> {
 
 /// Short lock around read-change-write of the config files. Separate from the
 /// device [`lock`]: `clipd forget` must work while sync holds that one.
-fn files_lock(dir: &Path) -> anyhow::Result<fs::File> {
+pub(crate) fn files_lock(dir: &Path) -> anyhow::Result<fs::File> {
     let path = dir.join("files.lock");
     let file = fs::OpenOptions::new()
         .create(true)
@@ -89,7 +89,7 @@ fn files_lock(dir: &Path) -> anyhow::Result<fs::File> {
 }
 
 /// Writes a file only the owner can read, via a temp file + rename.
-fn write_private(path: &Path, text: &str) -> anyhow::Result<()> {
+pub(crate) fn write_private(path: &Path, text: &str) -> anyhow::Result<()> {
     // Fresh temp file per process: an old or planted file is never reused, so the
     // owner-only mode always applies.
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
