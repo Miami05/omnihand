@@ -139,14 +139,29 @@ fn pair_flags_conflict_and_typos_show_usage() {
     assert!(stderr(&out).contains("6 digits"), "{}", stderr(&out));
 }
 
-/// Pairs two real `clipd` processes on this machine (the joiner finds the host
-/// through the UDP announcement) and returns what each printed and saved.
+/// The joiner uses the host's connection code: finding the host by its UDP
+/// broadcast is not what this checks, and CI runners do not reliably deliver it.
 #[test]
 fn pair_flags_set_the_owner() {
+    check_pair_flags("owner", true);
+}
+
+/// The same, but the joiner finds the host through the UDP broadcast: run with
+/// cargo test -p clipd -- --ignored
+#[test]
+#[ignore = "needs broadcast on the local network"]
+fn pair_finds_the_host_on_this_network() {
+    check_pair_flags("search", false);
+}
+
+/// Pairs two real `clipd` processes on this machine and checks what each
+/// printed and saved. `by_code`: the joiner gets the host's connection code,
+/// else it searches the local network.
+fn check_pair_flags(name: &str, by_code: bool) {
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
 
-    let base = std::env::temp_dir().join(format!("omnihand-cli-owner-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("omnihand-cli-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let (hdir, jdir) = (base.join("host"), base.join("join"));
     let mut host = Command::new(env!("CARGO_BIN_EXE_clipd"))
@@ -158,23 +173,33 @@ fn pair_flags_set_the_owner() {
         .spawn()
         .expect("failed to run clipd");
     let mut lines = BufReader::new(host.stdout.take().unwrap()).lines();
-    let pin = loop {
+    let prefix = if by_code {
+        "(not on the same network? run:  clipd pair "
+    } else {
+        "on the other device run:  clipd pair "
+    };
+    let code = loop {
         let line = lines
             .next()
             .expect("host ended before showing a code")
             .unwrap();
-        if let Some(p) = line.strip_prefix("on the other device run:  clipd pair ") {
-            break p.trim().to_owned();
+        if let Some(c) = line.strip_prefix(prefix) {
+            break c.trim_end_matches(')').to_owned();
         }
     };
     // No flag and no terminal: the joiner stays unasked and says so.
     let join = Command::new(env!("CARGO_BIN_EXE_clipd"))
-        .args(["pair", &pin])
+        .arg("pair")
+        .args(code.split_whitespace())
         .env("OMNIHAND_HOME", &jdir)
         .stdin(Stdio::null())
         .output()
         .expect("failed to run clipd");
     let join_out = String::from_utf8_lossy(&join.stdout).into_owned();
+    if !join.status.success() {
+        // Else the host keeps waiting for its whole 5 minutes.
+        let _ = host.kill();
+    }
     let rest: Vec<String> = lines.map(|l| l.unwrap_or_default()).collect();
     let host_status = host.wait().unwrap();
     let trust = |d: &std::path::Path| std::fs::read_to_string(d.join("trust")).unwrap_or_default();
