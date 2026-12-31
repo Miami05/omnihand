@@ -26,6 +26,7 @@ details { margin-bottom: 10px; color: var(--muted); }
 .conn-input { width: 100%; box-sizing: border-box; margin-top: 6px; padding: 5px; font-size: 11px; }
 .message { min-height: 1.4em; margin: 10px 0 0; }
 .message.error { color: #d1242f; }
+.devices .send-error { flex-basis: 100%; margin: 0; color: #d1242f; font-size: 13px; overflow-wrap: anywhere; }
 .devices { list-style: none; margin: 0; padding: 0; }
 .devices li { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--line); }
 .devices .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

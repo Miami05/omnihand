@@ -1721,14 +1721,14 @@ async fn send_to_reaches_only_the_chosen_device() -> anyhow::Result<()> {
     a.clip.copy("sent-on-purpose");
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(b.clip.writes_of("sent-on-purpose"), 0);
-    a.handle.send_to(c.id)?;
+    a.handle.send_to(c.id).await?;
     assert!(wait_clip(&c.clip, "sent-on-purpose").await);
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(b.clip.writes_of("sent-on-purpose"), 0, "B was not chosen");
     assert_eq!(c.clip.writes_of("sent-on-purpose"), 1);
     // Not connected (a device that is not paired at all): an error.
     let stranger = config::device_key(&fresh_dir("trust-stranger"))?.public();
-    assert!(a.handle.send_to(stranger).is_err());
+    assert!(a.handle.send_to(stranger).await.is_err());
     stop(&[&a, &b, &c]);
     Ok(())
 }

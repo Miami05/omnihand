@@ -39,9 +39,9 @@ use lifecycle::{Lifecycle, Started};
 use serde::Serialize;
 use status::{
     CONFIRM_TEXT, CONFIRM_TITLE, HELD_PAUSED_TEXT, NOTICE_GAP, RateLimit, SEND_HELD_LABEL,
-    SKIPPED_TEXT, SUSPECT_NOTICE_GAP, StatusDto, did_not_work, exclude_label, exclude_offer,
-    held_back_holds, held_back_text, held_text, menu_text, not_saved, notices, passwords_line,
-    pause_label, shortcut_taken_text, state_label, tooltip,
+    SKIPPED_TEXT, SUSPECT_NOTICE_GAP, StatusDto, exclude_label, exclude_offer, held_back_holds,
+    held_back_text, held_text, is_not_sent, menu_text, not_saved, not_sent, notices,
+    passwords_line, pause_label, shortcut_taken_text, state_label, tooltip,
 };
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -693,11 +693,18 @@ fn on_menu(app: &AppHandle, id: &str) {
             refresh(app);
         }
         id if id.starts_with("sendto:") => {
-            if let Err(e) = send_to_device(app, &id["sendto:".len()..]) {
-                eprintln!("{e}");
-                *lock(&state.error_notice) = Some(did_not_work(&e));
-                refresh(app);
-            }
+            // The menu is closed by now, so a failure is also a notification.
+            // Not awaited here: this is the UI thread.
+            let (app, id) = (app.clone(), id["sendto:".len()..].to_owned());
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = send_to_device(&app, &id).await {
+                    eprintln!("{e}");
+                    let text = not_sent(&e);
+                    *lock(&app.state::<AppState>().error_notice) = Some(text.clone());
+                    refresh(&app);
+                    show_notification(&app, text);
+                }
+            });
         }
         id if id.starts_with("ask:") => show_window(app),
         "pair" => show_window(app),
@@ -850,17 +857,23 @@ fn parse_id(id: &str) -> Result<iroh::EndpointId, String> {
 }
 
 /// "Send clipboard to <device>" (menu and window): one copy, on purpose.
-fn send_to_device(app: &AppHandle, id: &str) -> Result<(), String> {
+async fn send_to_device(app: &AppHandle, id: &str) -> Result<(), String> {
     let id = parse_id(id)?;
-    app.state::<AppState>()
-        .handle()?
-        .send_to(id)
-        .map_err(|e| format!("{e:#}"))
+    let h = app.state::<AppState>().handle()?;
+    h.send_to(id).await.map_err(|e| format!("{e:#}"))?;
+    // An earlier failed send is over now; any other notice stays.
+    let over = lock(&app.state::<AppState>().error_notice)
+        .take_if(|n| is_not_sent(n))
+        .is_some();
+    if over {
+        refresh(app);
+    }
+    Ok(())
 }
 
 #[tauri::command]
-fn send_to(app: AppHandle, id: String) -> Result<(), String> {
-    send_to_device(&app, &id)
+async fn send_to(app: AppHandle, id: String) -> Result<(), String> {
+    send_to_device(&app, &id).await.map_err(|e| not_sent(&e))
 }
 
 /// Saves the switch the user toggled (`auto` and/or `passwords`: `Some`). The

@@ -49,9 +49,53 @@ pub enum LinkCmd {
     },
     /// End the link to `peer` (no [`HubEvent::LinkEnded`] follows).
     Down { peer: EndpointId },
-    /// Send the current clipboard text to `peer` once, on purpose.
-    SendTo { peer: EndpointId },
+    /// Send the current clipboard text to `peer` once, on purpose. `reply`
+    /// always hears how it went, so a send never fails silently.
+    SendTo {
+        peer: EndpointId,
+        reply: oneshot::Sender<Result<(), NotSent>>,
+    },
 }
+
+/// Why [`LinkCmd::SendTo`] sent nothing. Never holds the clipboard text. The
+/// texts are shown to the user as they are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotSent {
+    NotConnected,
+    /// The clipboard is empty, or holds something else (e.g. an image).
+    NoText,
+    Unreadable,
+    /// The clipboard changed while it was read.
+    Changed,
+    /// The copy comes from an app on the "never sync" list.
+    IgnoredApp,
+    TooLarge,
+    /// A password, and passwords are not allowed for this device (here or there).
+    Password,
+    /// The device's queue is full.
+    Busy,
+}
+
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            NotSent::NotConnected => "that device is not connected right now",
+            NotSent::NoText => "the clipboard holds no text - copy some text first",
+            NotSent::Unreadable => "the clipboard could not be read - try again",
+            NotSent::Changed => "the clipboard changed while it was read - try again",
+            NotSent::IgnoredApp => {
+                "this copy comes from an app on the \"Never sync copies from...\" list"
+            }
+            NotSent::TooLarge => "the copied text is larger than 1 MiB",
+            NotSent::Password => {
+                "this copy is a password, and passwords are not allowed for that device"
+            }
+            NotSent::Busy => "that device is not keeping up - try again in a moment",
+        })
+    }
+}
+
+impl std::error::Error for NotSent {}
 
 /// What the hub reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,7 +227,13 @@ pub async fn run_hub<C: Clipboard>(
                         secret = wipe(&mut clip, &mut guard, secret.take());
                     }
                 }
-                Some(LinkCmd::SendTo { peer }) => send_to(&mut clip, peer, &guard, &out),
+                Some(LinkCmd::SendTo { peer, reply }) => {
+                    let sent = send_to(&mut clip, peer, &guard, &out);
+                    if let Err(why) = sent {
+                        eprintln!("nothing sent to {peer}: {why}");
+                    }
+                    let _ = reply.send(sent); // the asker may be gone
+                }
             },
             msg = from_links.recv() => match msg {
                 // The hub keeps a sender itself, so this never ends.
@@ -441,10 +491,17 @@ impl Outbox {
         }
     }
     /// Hands one frame to `peer`'s writer without ever waiting for it. `auto`:
-    /// sent because the link receives copies automatically.
-    fn enqueue(&self, peer: &EndpointId, text: &Arc<str>, sensitive: bool, auto: bool) {
+    /// sent because the link receives copies automatically. Says why if the
+    /// frame was not taken (an automatic copy may ignore that).
+    fn enqueue(
+        &self,
+        peer: &EndpointId,
+        text: &Arc<str>,
+        sensitive: bool,
+        auto: bool,
+    ) -> Result<(), NotSent> {
         let Some(link) = self.links.get(peer) else {
-            return;
+            return Err(NotSent::NotConnected);
         };
         let frame = Frame {
             text: text.clone(),
@@ -452,12 +509,13 @@ impl Outbox {
             auto,
         };
         match link.queue.try_send(frame) {
-            Ok(()) => {}
+            Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => {
                 eprintln!("{peer} is not keeping up - dropped a clip for it");
+                Err(NotSent::Busy)
             }
             // The link is ending; that is reported on its own.
-            Err(TrySendError::Closed(_)) => {}
+            Err(TrySendError::Closed(_)) => Err(NotSent::NotConnected),
         }
     }
     /// Starts the reader and writer of a new link to `peer`; an older link to
@@ -737,7 +795,7 @@ fn text_copy(text: &str, app: Option<String>, guard: &mut LoopGuard, out: &mut O
     guard.sent(text);
     let text: Arc<str> = Arc::from(text);
     for peer in out.auto_peers() {
-        out.enqueue(&peer, &text, false, true);
+        let _ = out.enqueue(&peer, &text, false, true);
     }
 }
 
@@ -822,7 +880,7 @@ fn password_copy(
         eprintln!("sending a password (cleared on the other device after 30 s)");
         let shared: Arc<str> = Arc::from(text);
         for peer in &send {
-            out.enqueue(peer, &shared, true, true);
+            let _ = out.enqueue(peer, &shared, true, true);
         }
     }
     w.sent_any |= !send.is_empty();
@@ -949,7 +1007,7 @@ fn send_held_copy(held: &mut Option<Held>, out: &mut Outbox) {
     let text: Arc<str> = Arc::from(item.text.as_str());
     for peer in &item.for_peers {
         if out.links.get(peer).is_some_and(|l| l.policy().auto) {
-            out.enqueue(peer, &text, false, true);
+            let _ = out.enqueue(peer, &text, false, true);
         }
     }
 }
@@ -966,52 +1024,50 @@ fn drop_held_if_same(held: &mut Option<Held>, text: &str, out: &Outbox) {
 /// whatever its automatic switch and even while paused. A copy from an ignored
 /// app stays here; a password goes only as a password and only where allowed;
 /// a look-alike goes as normal text (the user chose the device). The loop guard
-/// is only read, never changed.
-fn send_to<C: Clipboard>(clip: &mut C, peer: EndpointId, guard: &LoopGuard, out: &Outbox) {
-    let Some(link) = out.links.get(&peer) else {
-        eprintln!("not connected to {peer} - nothing sent");
-        return;
-    };
+/// is only read, never changed. `Ok`: handed to the link's writer (not yet
+/// received by the peer).
+fn send_to<C: Clipboard>(
+    clip: &mut C,
+    peer: EndpointId,
+    guard: &LoopGuard,
+    out: &Outbox,
+) -> Result<(), NotSent> {
+    let link = out.links.get(&peer).ok_or(NotSent::NotConnected)?;
     let token = clip.change_token();
     let ignored_before = clip.ignored();
     let sensitive_before = clip.is_sensitive();
     let text = match clip.get_text() {
         Ok(Some(t)) if !t.is_empty() => t,
-        Ok(_) => {
-            eprintln!("the clipboard holds no text - nothing sent");
-            return;
-        }
+        Ok(_) => return Err(NotSent::NoText),
         Err(e) => {
             eprintln!("could not read the clipboard: {e:#}");
-            return;
+            return Err(NotSent::Unreadable);
         }
     };
     let ignored = ignored_before || clip.ignored();
     let sensitive = sensitive_before || clip.is_sensitive() || guard.was_secret(&text);
     if clip.change_token() != token {
-        eprintln!("the clipboard changed while it was read - nothing sent, try again");
-        return;
+        return Err(NotSent::Changed);
     }
     if ignored {
         out.local(SyncEvent::CopyIgnored {
             app: clip.source_app(),
         });
-        return;
+        return Err(NotSent::IgnoredApp);
     }
     if text.len() > MAX_CLIP {
-        eprintln!("skipped a clip larger than 1 MiB");
-        return;
+        return Err(NotSent::TooLarge);
     }
     let text: Arc<str> = Arc::from(text);
     if !sensitive {
-        out.enqueue(&peer, &text, false, false);
+        out.enqueue(&peer, &text, false, false)
     } else if out.passwords() && link.policy().passwords && link.info.peer_passwords() == Some(true)
     {
         eprintln!("sending a password (cleared on the other device after 30 s)");
-        out.enqueue(&peer, &text, true, false);
+        out.enqueue(&peer, &text, true, false)
     } else {
-        eprintln!("did not send a password to {peer} - it may not get passwords");
         out.report(HubEvent::Sync(peer, SyncEvent::PasswordHeldBack));
+        Err(NotSent::Password)
     }
 }
 
@@ -1276,6 +1332,16 @@ mod tests {
                 .expect("was reading")
         }
 
+        /// "Send clipboard to" `peer`, and what the hub answered.
+        async fn send_to(&self, peer: EndpointId) -> Result<(), NotSent> {
+            let (reply, answer) = oneshot::channel();
+            self.cmds
+                .send(LinkCmd::SendTo { peer, reply })
+                .await
+                .unwrap();
+            answer.await.expect("the hub always answers")
+        }
+
         /// Gives the hub a moment to take in links and announcements.
         async fn settle(&self) {
             tokio::time::sleep(POLL * 6).await;
@@ -1396,7 +1462,7 @@ mod tests {
         rig.copy("only-mine");
         assert_eq!(a.next(SOON).await, Some(text("only-mine")));
         b.nothing(QUIET, "auto off: nothing automatic").await;
-        rig.cmds.send(LinkCmd::SendTo { peer: b.id }).await.unwrap();
+        assert_eq!(rig.send_to(b.id).await, Ok(()));
         assert_eq!(b.next(SOON).await, Some(text("only-mine")));
         b.nothing(QUIET, "sent once").await;
         a.nothing(Duration::from_millis(50), "A got nothing more")
@@ -1519,17 +1585,58 @@ mod tests {
         rig.settle().await;
         rig.copy("while-paused");
         a.nothing(QUIET, "paused: nothing automatic").await;
-        rig.cmds.send(LinkCmd::SendTo { peer: a.id }).await.unwrap();
+        assert_eq!(rig.send_to(a.id).await, Ok(()));
         assert_eq!(a.next(SOON).await, Some(text("while-paused")));
         rig.clip.set_ignored(true);
         rig.copy("from-an-ignored-app");
-        rig.cmds.send(LinkCmd::SendTo { peer: a.id }).await.unwrap();
+        assert_eq!(rig.send_to(a.id).await, Err(NotSent::IgnoredApp));
         assert!(
             rig.wait_event(&HubEvent::Local(SyncEvent::CopyIgnored { app: None }), SOON)
                 .await
         );
         a.nothing(QUIET, "an ignored app's copy stays here").await;
         rig.finish(vec![a]).await;
+    }
+
+    #[tokio::test]
+    async fn send_to_says_why_nothing_was_sent() {
+        let rig = Rig::new(false).await;
+        let stranger = iroh::SecretKey::generate().public();
+        assert_eq!(rig.send_to(stranger).await, Err(NotSent::NotConnected));
+        let off = LinkPolicy {
+            auto: false,
+            passwords: false,
+        };
+        let mut a = rig.link(off, None, true).await;
+        rig.settle().await;
+        assert_eq!(rig.send_to(a.id).await, Err(NotSent::NoText));
+        rig.copy("");
+        assert_eq!(rig.send_to(a.id).await, Err(NotSent::NoText));
+        rig.copy(&"x".repeat(MAX_CLIP + 1));
+        assert_eq!(rig.send_to(a.id).await, Err(NotSent::TooLarge));
+        rig.clip.clone().set_secret("hunter2").unwrap();
+        assert_eq!(rig.send_to(a.id).await, Err(NotSent::Password));
+        a.nothing(QUIET, "nothing was sent").await;
+        rig.clip.set_sensitive(false);
+        rig.copy("works-again");
+        assert_eq!(rig.send_to(a.id).await, Ok(()));
+        assert_eq!(a.next(SOON).await, Some(text("works-again")));
+        rig.finish(vec![a]).await;
+    }
+
+    #[tokio::test]
+    async fn send_to_a_stuck_link_says_busy() {
+        let rig = Rig::new(false).await;
+        let mut a = rig.link(ALL, None, true).await;
+        let b = rig.link(ALL, None, false).await;
+        rig.settle().await;
+        jam(&rig, &mut a).await;
+        let mut last = Ok(());
+        for _ in 0..=LINK_QUEUE {
+            last = rig.send_to(b.id).await;
+        }
+        assert_eq!(last, Err(NotSent::Busy));
+        rig.finish(vec![a, b]).await;
     }
 
     #[tokio::test]
@@ -1714,7 +1821,7 @@ mod tests {
         rig.settle().await;
         rig.copy("sent-on-purpose");
         assert_eq!(a.next(SOON).await, Some(text("sent-on-purpose")));
-        rig.cmds.send(LinkCmd::SendTo { peer: b.id }).await.unwrap();
+        assert_eq!(rig.send_to(b.id).await, Ok(()));
         rig.settle().await;
         b.start_reading();
         let got: Vec<_> = b

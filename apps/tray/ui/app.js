@@ -36,6 +36,9 @@ let lastSeq = 0;
 // Forget asks "Also remove <name> from your other devices?" inline: the id
 // being asked about (survives the redraws a status change causes).
 let forgetAsk = null;
+// Device id -> why the last "Send copy" to it sent nothing. Shown in the
+// device's row, next to the button (the message line is far up, out of view).
+const sendErrors = new Map();
 // After "My device": { id, name, others } while "Also connect ... with your
 // other devices" is open.
 let introAsk = null;
@@ -210,7 +213,17 @@ function deviceItem(d) {
   li.append(name, state);
   if (!d.paired) return li;
   if (d.connected) {
-    li.append(button("Send copy", () => invoke("send_to", { id: d.id })));
+    li.append(button("Send copy", async () => {
+      let error = null;
+      try {
+        await invoke("send_to", { id: d.id });
+      } catch (e) {
+        error = String(e);
+      }
+      if (error) sendErrors.set(d.id, error);
+      else sendErrors.delete(d.id);
+      if (lastStatus) render(lastStatus);
+    }));
   }
   if (forgetAsk === d.id) {
     const q = document.createElement("div");
@@ -247,6 +260,13 @@ function deviceItem(d) {
       invoke("set_trust", { id: d.id, auto: null, passwords: on })),
   );
   li.append(switches);
+  if (sendErrors.has(d.id)) {
+    const why = document.createElement("p");
+    why.className = "send-error";
+    why.setAttribute("role", "alert");
+    why.textContent = sendErrors.get(d.id);
+    li.append(why);
+  }
   return li;
 }
 

@@ -282,11 +282,17 @@ pub fn not_saved(e: &str) -> String {
     format!("Not saved: {e}")
 }
 
-/// The notice for anything else the user asked for that did not work (e.g.
-/// "Send clipboard to" a device that just went away).
-pub fn did_not_work(e: &str) -> String {
-    format!("Did not work: {e}")
+/// The notice for a "Send clipboard to" that sent nothing.
+pub fn not_sent(e: &str) -> String {
+    format!("{NOT_SENT}{e}")
 }
+
+/// Whether `notice` came from [`not_sent`] (over once a later send works).
+pub fn is_not_sent(notice: &str) -> bool {
+    notice.starts_with(NOT_SENT)
+}
+
+const NOT_SENT: &str = "Not sent: ";
 
 /// "<device> does not know this device any more - pair again".
 pub fn refused_text(device: &str) -> String {
@@ -668,11 +674,18 @@ mod tests {
         let dto = StatusDto::new(&s, None, n.clone(), None);
         assert_eq!(dto.notices, n);
         // Not every error is a failed save.
-        let e = did_not_work("that device is not connected right now");
+        let e = not_sent("that device is not connected right now");
         assert_eq!(
             notices(&running(), Some(&e), None),
-            vec!["Did not work: that device is not connected right now".to_owned()]
+            vec!["Not sent: that device is not connected right now".to_owned()]
         );
+    }
+
+    #[test]
+    fn only_a_failed_send_is_over_after_the_next_send() {
+        assert_eq!(not_sent("no text"), "Not sent: no text");
+        assert!(is_not_sent(&not_sent("no text")));
+        assert!(!is_not_sent(&not_saved("disk full")));
     }
 
     #[test]

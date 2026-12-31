@@ -938,20 +938,25 @@ impl EngineHandle {
     }
 
     /// "Send clipboard to": sends the current clipboard text to this device
-    /// once, whatever its "receives automatically" switch says. Fails if it is
-    /// not connected. Nobody is asked first: a marked password still goes
+    /// once, whatever its "receives automatically" switch says. Fails, with a
+    /// reason for the user, whenever nothing was sent; `Ok` means it is on its
+    /// way, not that it arrived. Nobody is asked first: a marked password still goes
     /// only as a password and only where passwords are allowed (this device's
     /// setting, the device's switch and its own answer); a copy from an
     /// ignored app is never sent; a copy that only looks like a password goes
     /// as normal text (the user chose the device).
-    pub fn send_to(&self, id: EndpointId) -> anyhow::Result<()> {
+    pub async fn send_to(&self, id: EndpointId) -> anyhow::Result<()> {
         let shared = self.shared();
         if !shared.live.borrow().contains_key(&id) {
             bail!("that device is not connected right now");
         }
-        if !shared.link_cmd(LinkCmd::SendTo { peer: id }) {
+        let (reply, answer) = oneshot::channel();
+        if !shared.link_cmd(LinkCmd::SendTo { peer: id, reply }) {
             bail!("omnihand is busy or has stopped - try again");
         }
+        answer
+            .await
+            .map_err(|_| anyhow!("omnihand has stopped - try again"))??;
         Ok(())
     }
 
