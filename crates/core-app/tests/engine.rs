@@ -1650,10 +1650,7 @@ async fn an_unreadable_paired_list_does_not_stop_sync() -> anyhow::Result<()> {
     let mut b = dev("unread-b")?;
     write_pairing(&a, &b).await?;
     assert!(connected(&mut a, &mut b).await);
-    let file = a.dir.join("paired-devices.txt");
-    let saved = std::fs::read(&file)?;
-    std::fs::remove_file(&file)?;
-    std::fs::create_dir_all(file.join("blocked"))?;
+    let saved = make_list_unreadable(&a.dir)?;
     tokio::time::sleep(Duration::from_secs(3)).await;
     let s = a.handle.status();
     assert!(
@@ -1662,12 +1659,57 @@ async fn an_unreadable_paired_list_does_not_stop_sync() -> anyhow::Result<()> {
         s.phase
     );
     assert!(shows(&s, b.id), "the session was ended");
-    std::fs::remove_dir_all(&file)?;
-    std::fs::write(&file, saved)?;
+    replace_list(&a.dir, &saved)?;
     b.clip.copy("after-unreadable");
     assert!(wait_clip(&a.clip, "after-unreadable").await);
     stop(&[&a, &b]);
     Ok(())
+}
+
+/// The same right after connecting: A takes B's connection before its own next
+/// look at the list, so the last list it read does not have B yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_unreadable_right_after_connecting_does_not_stop_sync() -> anyhow::Result<()> {
+    let (x, y) = (fresh_dir("unread-new-x"), fresh_dir("unread-new-y"));
+    let key = |d: &PathBuf| config::device_key(d).map(|k| k.public());
+    // The smaller key dials: that is B, so A is the one that waits.
+    let (a_dir, b_dir) = if key(&x)?.as_bytes() > key(&y)?.as_bytes() {
+        (x, y)
+    } else {
+        (y, x)
+    };
+    let mut b = start_dev(b_dir, options("unread-new-b"), TestClip::default())?;
+    // Both look once a second from their start: A looks half a second after B.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut a = start_dev(a_dir, options("unread-new-a"), TestClip::default())?;
+    write_pairing(&a, &b).await?;
+    assert!(connected(&mut a, &mut b).await);
+    let saved = make_list_unreadable(&a.dir)?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    b.clip.copy("while-unreadable");
+    assert!(
+        wait_clip(&a.clip, "while-unreadable").await,
+        "the session was ended"
+    );
+    replace_list(&a.dir, &saved)?;
+    stop(&[&a, &b]);
+    Ok(())
+}
+
+/// Replaces the paired list in one step, as the app saves it. (Were it missing
+/// for a moment, that would mean "nobody is paired" and rightly end sessions.)
+fn replace_list(dir: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = dir.join("swap.tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, dir.join("paired-devices.txt"))
+}
+
+/// Makes the paired list fail to read (it is not text). Returns what it held.
+fn make_list_unreadable(dir: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+    let saved = std::fs::read(dir.join("paired-devices.txt"))?;
+    replace_list(dir, &[0xff, 0xfe])?;
+    assert!(config::Paired::load(dir).is_err(), "must be unreadable");
+    Ok(saved)
 }
 
 /// Three connected devices; A treats C as someone else's device.

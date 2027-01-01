@@ -1976,6 +1976,9 @@ impl Manager<'_> {
             return;
         };
         let name = printable(&now.name(&peer));
+        // The list this session was accepted on: if the next round cannot read
+        // it, the older one may not have this device yet and would end it.
+        self.paired = now;
         // Its switches as they are now (fail closed if they cannot be read).
         let trust = match config::Trust::load(&self.shared.dir) {
             Ok(t) => t.get(&peer),
