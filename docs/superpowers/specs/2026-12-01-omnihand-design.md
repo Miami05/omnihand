@@ -129,7 +129,7 @@ added 2026-12-13.*
 |---|---|---|
 | 2i | **Different networks:** sync works when the devices are on different networks, through the encrypted n0 relay | ✅ **Passed 2026-12-08** with v0.1.1: Mac on a phone hotspot, Windows on home Wi-Fi, copies in both directions |
 | 2f | **Browser passwords:** recognise passwords copied from the password managers of Edge, Chrome, Firefox and Safari, and from websites. Spec: `specs/2026-12-08-2f-password-detection-design.md`; plan: `plans/2026-12-08-2f-password-detection.md` | **in progress** (branch `2f-password-detection`; docs written, owner live checks open) |
-| 2g | **Several devices at once:** more than one paired device in a live session (today a third device waits) | after 2f |
+| 2g | **Several devices at once:** more than one paired device in a live session (today a third device waits) | **built** on branch `2g-several-devices`; release target v0.3.0; owner live checks open |
 | 2h | **Images** in the clipboard | after 2g |
 
 ### 6.2 Later additions (owner, 2026-12-04)
@@ -191,6 +191,17 @@ details change often, so check them again when Phase 4 starts):
 - **Password rule stays:** an intent never sends a clip that iOS or a
   password manager marks as sensitive unless *Also sync passwords* is on on
   both devices.
+
+**The phone as a control and paste point (owner, 2026-12-13).** With 2g a
+phone is one more device in the user's group, so Phase 4 (iPhone) and Phase 5
+(Android) also cover:
+- **Paste anywhere on the phone:** the omnihand keyboard pastes the latest
+  copy from any of the user's devices into any app or web page.
+- **Send from any app or the browser** through the share sheet / share target.
+- **Control from the phone:** see the device list and who is syncing, pause
+  and resume, "Send clipboard to <device>", and the per-device switches of 2g
+  ("Receives my copies automatically", "Also receives my passwords").
+- A device **without** omnihand still uses the QR web page (Phase 9).
 
 ### 6.4 Bring your own AI — Phase 6 (owner, 2026-12-08)
 

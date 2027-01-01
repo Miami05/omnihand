@@ -6,6 +6,7 @@ pub mod classify;
 pub mod clipboard;
 pub mod config;
 pub mod engine;
+pub mod mesh;
 pub mod pair;
 pub mod sensitive;
 

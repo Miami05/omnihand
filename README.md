@@ -8,8 +8,8 @@ that could read what you copy.
 
 *Formerly **clipmesh**. Renamed in v0.1.1, because several other projects already use that name.*
 
-**Status: v0.2 alpha.** Text syncs between two paired computers (Windows ↔ macOS). This is
-Phase 2 of a [16-phase roadmap](docs/superpowers/specs/2026-12-01-omnihand-design.md) toward full
+**Status: v0.2 alpha** (several devices at once is built for v0.3, not released yet). Text syncs
+between paired computers (Windows ↔ macOS). This is Phase 2 of a [16-phase roadmap](docs/superpowers/specs/2026-12-01-omnihand-design.md) toward full
 continuity across Windows, macOS, iPhone and Android: files, then screens.
 
 ## Install
@@ -49,6 +49,33 @@ The menu shows each paired device (connected, nearby or not nearby), and has:
   this is on on **both** computers. The receiving computer keeps them out of clipboard history and
   clears them after 30 seconds, and also on Quit, logout and sleep.
 - **Start at login** and **Quit**.
+
+## Several devices
+
+The next version (v0.3, not released yet) keeps **all** your paired devices in sync at the same
+time. There is no limit on the number of devices. It was tested with 10: all connected in about
+2.3 seconds, and one copy reached the other 9 in about 115 ms.
+
+- **My device or someone else's.** While pairing, each side is asked `Is <name> your device or
+  someone else's?` (`clipd pair --mine` / `--others` does the same). Your own devices get every
+  copy automatically. **Someone else's device gets nothing automatically** until you switch it on.
+- **Two switches per device** in the window's device list: *Receives my copies automatically* and
+  *Also receives my passwords*. Switching on passwords for someone else's device asks once:
+  `<name> will receive your passwords. Continue?` The switches only control what *this* device
+  sends.
+- **Send clipboard to ▸ `<device>`** (tray menu, or **Send copy** in the window) sends the current
+  copy once to one connected device, also to someone else's. A real password still needs that
+  device's password switch.
+- **Pair once.** Pair a new device with any one of your devices and answer *My device*. omnihand
+  asks `Also connect <name> with your other devices: ...?` and introduces them, so ten devices need
+  nine pairings, not 45. Offline devices get the introduction when they next connect. Only devices
+  marked "my device" can introduce others.
+- **Remove everywhere.** *Forget* asks `Also remove <name> from your other devices?` Yes shuts a
+  lost device out of all your devices (an offline one the next time it connects with the device where you clicked Forget). A device that got a "removed everywhere" message
+  accepts that device again only after you pair with it directly; automatic introductions are
+  blocked on purpose. A plain remove also stops old introductions from bringing the device back.
+- **Mixed versions.** A v0.2.0 device keeps syncing, but it syncs with only one newer device at a time (the others are turned away as busy),
+  and introductions and remove-everywhere do not reach it. Update all your devices to use pair once.
 
 ## What omnihand treats as a password
 
@@ -90,12 +117,12 @@ held copy lives in memory only, for 2 minutes, and omnihand never shows it.
 
 - Passwords you chose yourself and copy from a browser extension are **not** recognised as
   passwords (see [above](#what-omnihand-treats-as-a-password)): use Pause 60 s first.
-- One other computer at a time.
+- Until v0.3, one other computer at a time (v0.3 syncs several devices, see [above](#several-devices)).
 - Text only: no images or files yet.
 - iPhone only through a Mac (Apple's Universal Clipboard). No iPhone, Android or Linux app yet.
 - Each computer announces itself on its local network (device key only, no name), also on public
   Wi-Fi. A setting to turn this off is planned.
-- More in the [release notes](docs/release-notes/v0.2.0.md).
+- More in the [release notes](docs/release-notes/v0.2.0.md) (draft for the next version: [v0.3.0](docs/release-notes/v0.3.0.md)).
 
 ## How it works
 
@@ -115,6 +142,10 @@ clipd pair                      clipd pair <6-digit code shown on A>
 clipd sync                      clipd sync
 clipd devices                   # who is paired / nearby
 ```
+
+`clipd pair --mine` or `clipd pair --others` says whether the new device is yours or someone
+else's (without it, `clipd pair` asks). `clipd forget <name>` removes a device and blocks old
+introductions from bringing it back.
 
 `clipd sync --with-passwords` also syncs passwords (both sides must opt in). Only one omnihand
 runs per computer, so `clipd sync` refuses to start while the app runs.

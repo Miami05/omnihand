@@ -778,6 +778,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "core-net",
+ "iroh",
  "tokio",
 ]
 

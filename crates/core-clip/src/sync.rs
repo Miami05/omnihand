@@ -1,12 +1,13 @@
-//! The sync loop: watch the local clipboard, send new copies, apply peer copies.
+//! Sync settings and events, and the one-peer sync entry points (each runs a
+//! [`crate::hub`] with a single link).
 
 use std::time::Duration;
 
-use core_net::{ClipRx, ClipTx, MAX_CLIP};
+use core_net::{ClipRx, ClipTx};
 use tokio::sync::{mpsc, watch};
-use tokio::time::Instant;
 
-use crate::{Clipboard, LoopGuard};
+use crate::Clipboard;
+use crate::hub::{HubEvent, LinkCmd, LinkPolicy, run_hub};
 
 /// How often the local clipboard is checked.
 pub const DEFAULT_POLL: Duration = Duration::from_millis(300);
@@ -108,12 +109,6 @@ pub async fn run_sync<C: Clipboard>(
     run_sync_with(clip, tx, rx, opts).await
 }
 
-/// A received password still on the clipboard, and when to clear it.
-struct Secret {
-    until: Instant,
-    hash: blake3::Hash,
-}
-
 /// Runs until the peer closes the channel (`Ok`) or the connection breaks (`Err`).
 ///
 /// Whatever is on the clipboard when sync starts is NOT sent — only new copies are.
@@ -145,593 +140,58 @@ pub async fn run_sync_live<C: Clipboard>(
 }
 
 /// Like [`run_sync_live`], and also reports [`SyncEvent`]s on `events`.
-pub async fn run_sync_events<C: Clipboard>(
-    mut clip: C,
-    mut tx: ClipTx,
-    mut rx: ClipRx,
-    opts: SyncOptions,
-    mut ctl: watch::Receiver<Control>,
-    events: Option<mpsc::UnboundedSender<SyncEvent>>,
-) -> anyhow::Result<()> {
-    let mut now_ctl = *ctl.borrow_and_update();
-    let mut ctl_open = true;
-    // ClipRx::recv is not cancel-safe, so it gets its own task feeding a channel.
-    let (incoming_tx, mut incoming) = mpsc::channel(16);
-    // Stopped when this function returns or is dropped mid-way (a session
-    // replaced by the same device connecting again), so the old connection
-    // does not linger until its idle timeout.
-    let reader = AbortOnDrop(tokio::spawn(async move {
-        loop {
-            let msg = rx.recv().await;
-            let done = !matches!(msg, Ok(Some(_)));
-            if incoming_tx.send(msg).await.is_err() || done {
-                break;
-            }
-        }
-    }));
-
-    let mut guard = LoopGuard::default();
-    // What is on the clipboard now is marked as seen, never sent. If it cannot be
-    // read cleanly yet, nothing is sent until it can (same as after a resume).
-    let seeded = reseed(&mut clip, &mut guard);
-    let mut pending: Option<(String, Option<u64>)> = None;
-    let mut secret: Option<Secret> = None;
-    // The latest suspect copy, in memory only, for "send as normal text".
-    let mut held: Option<Held> = None;
-    let mut tick = tokio::time::interval(opts.poll);
-    // After sleep/wake, do not fire a burst of missed ticks.
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Tell the peer whether it may send us passwords.
-    if let Err(e) = tx.announce(now_ctl.passwords).await {
-        reader.0.abort();
-        tx.close();
-        return Err(e);
-    }
-    // The outbox reads the settings live, so a change made while a send is in
-    // progress (e.g. during the flush pause) is honoured at the moment of sending.
-    let mut out = Outbox {
-        tx: &mut tx,
-        live: ctl.clone(),
-        seen_pauses: now_ctl.pauses,
-        events,
-        held_ttl: opts.held_ttl,
-    };
-    // After a resume, sending waits until the clipboard could be read once, so a
-    // copy made while paused is never taken for a new one.
-    let mut resync = !seeded;
-
-    let result = loop {
-        let wipe_at = secret.as_ref().map(|s| s.until);
-        let held_until = held.as_ref().map(|h| h.until);
-        tokio::select! {
-            // A settings change is handled before anything else that is ready
-            // at the same time: a poll must never act on a pause it has not seen.
-            // (The settings change rarely, so this cannot starve the others.)
-            biased;
-            changed = ctl.changed(), if ctl_open => {
-                if changed.is_err() {
-                    ctl_open = false; // nobody can change the settings any more
-                    continue;
-                }
-                let new = *ctl.borrow_and_update();
-                if new.passwords != now_ctl.passwords {
-                    // Clear locally first: the announcement may wait on the network.
-                    if !new.passwords {
-                        secret = wipe(&mut clip, &mut guard, secret.take());
-                    }
-                    if let Err(e) = out.tx.announce(new.passwords).await {
-                        break Err(e);
-                    }
-                }
-                // Paused (and maybe resumed already) since the last look.
-                let paused_meanwhile = new.pauses != now_ctl.pauses;
-                if new.paused || paused_meanwhile {
-                    pending = None;
-                }
-                if (now_ctl.paused || paused_meanwhile) && !new.paused {
-                    // Resuming: what was copied while paused stays here.
-                    resync = !reseed(&mut clip, &mut guard);
-                }
-                let send_held_asked = new.send_held != now_ctl.send_held;
-                now_ctl = new;
-                out.seen_pauses = new.pauses;
-                if send_held_asked
-                    && let Err(e) = send_held_copy(&mut held, &mut out).await
-                {
-                    break Err(e);
-                }
-            }
-            // The held suspect copy runs out: dropped, never sent after this.
-            _ = wait_until(held_until) => {
-                held = None;
-                out.report(SyncEvent::HeldCleared);
-            }
-            // Second, so a peer that keeps sending cannot hold off the clearing
-            // of a received password.
-            _ = wait_until(wipe_at) => {
-                secret = wipe(&mut clip, &mut guard, secret.take());
-            }
-            msg = incoming.recv() => match msg {
-                Some(Ok(Some(_))) if now_ctl.paused => {
-                    eprintln!("paused - ignored a clip from the other device");
-                }
-                Some(Ok(Some(peer))) => {
-                    if peer.sensitive && !out.passwords() {
-                        eprintln!(
-                            "did not take a password from the other device - start sync with  \
-                             --with-passwords  on both devices to allow it"
-                        );
-                        continue;
-                    }
-                    // Just resumed and the clipboard could not be read yet: what is
-                    // there may have been copied while paused, so it is not flushed.
-                    if resync {
-                        resync = !reseed(&mut clip, &mut guard);
-                    }
-                    // A local copy made since the last poll must go out first,
-                    // or the incoming clip would overwrite it unseen.
-                    if !resync && let Err(e) =
-                        send_local_change(&mut clip, &mut guard, &mut pending, &mut held, &mut out, true).await
-                    {
-                        break Err(e);
-                    }
-                    // The settings may have changed during the flush.
-                    if out.paused() || (peer.sensitive && !out.passwords()) {
-                        continue;
-                    }
-                    let written = if peer.sensitive {
-                        clip.set_secret(&peer.text)
-                    } else {
-                        clip.set_text(&peer.text)
-                    };
-                    if let Err(e) = written {
-                        eprintln!("could not write clipboard: {e:#}");
-                        // A half-written password (text on the clipboard, markers
-                        // missing) must not stay there or be sent back as text.
-                        // Record whatever of it landed (Windows may have cut it at
-                        // a NUL) as seen, so it is never sent on, and clear it at
-                        // once through the retrying wipe.
-                        if peer.sensitive {
-                            let landed = match clip.get_text() {
-                                Ok(Some(t)) if !t.is_empty() && peer.text.starts_with(&t) => t,
-                                _ => peer.text.clone(),
-                            };
-                            guard.applied_remote(&landed);
-                            guard.set_token(clip.change_token());
-                            secret = Some(Secret {
-                                until: Instant::now(),
-                                hash: blake3::hash(landed.as_bytes()),
-                            });
-                        }
-                        continue;
-                    }
-                    // Remember what the clipboard really holds now: the OS may have
-                    // normalised it (line endings, NUL), and that must not echo back.
-                    let readback = clip.get_text().ok().flatten();
-                    let now = readback.as_deref().unwrap_or(&peer.text);
-                    guard.applied_remote(now);
-                    let token = clip.change_token();
-                    guard.set_token(token);
-                    secret = peer.sensitive.then(|| Secret {
-                        until: Instant::now() + opts.secret_ttl,
-                        hash: blake3::hash(now.as_bytes()),
-                    });
-                }
-                Some(Ok(None)) | None => break Ok(()),
-                Some(Err(e)) => break Err(e),
-            },
-            _ = tick.tick() => {
-                if now_ctl.paused {
-                    continue;
-                }
-                if resync {
-                    resync = !reseed(&mut clip, &mut guard);
-                    continue;
-                }
-                if let Err(e) =
-                    send_local_change(&mut clip, &mut guard, &mut pending, &mut held, &mut out, false).await
-                {
-                    break Err(e);
-                }
-            }
-        }
-    };
-    // Sync is over: a received password must not outlive it on the clipboard.
-    // The clipboard may be busy for a moment: try a few times.
-    for _ in 0..5 {
-        secret = wipe(&mut clip, &mut guard, secret.take());
-        if secret.is_none() {
-            break;
-        }
-        tokio::time::sleep(WIPE_RETRY / 5).await;
-    }
-    reader.0.abort();
-    tx.close();
-    result
-}
-
-/// Records what is on the clipboard now as already seen (after a pause).
-/// False if the clipboard could not be read: try again later, send nothing.
-/// The change token is read before and after the text and must match, so the
-/// text is paired with the right token (on Windows, reading delayed-rendered
-/// data may move it).
-fn reseed<C: Clipboard>(clip: &mut C, guard: &mut LoopGuard) -> bool {
-    let token = clip.change_token();
-    match clip.get_text() {
-        Ok(Some(current)) => {
-            if clip.change_token() != token {
-                return false; // changed while reading: try again later
-            }
-            // A clip received from the peer stays marked as received, and a
-            // re-copy of the last text made while paused stays here.
-            guard.seed(&current, token);
-            true
-        }
-        Ok(None) => {
-            guard.reset();
-            true
-        }
-        Err(_) => false,
-    }
-}
-
-/// Sleeps until `at`; forever if there is nothing to wait for.
-async fn wait_until(at: Option<Instant>) {
-    match at {
-        Some(at) => tokio::time::sleep_until(at).await,
-        None => std::future::pending().await,
-    }
-}
-
-/// Pause before trying again to clear a password when the clipboard was busy.
-const WIPE_RETRY: Duration = Duration::from_secs(1);
-
-/// Clears the clipboard if it still holds the received password `secret` (a newer
-/// copy made by the user is left alone). Returns the secret again, due a moment
-/// later, if the clipboard could not be read or cleared right now.
-fn wipe<C: Clipboard>(
-    clip: &mut C,
-    guard: &mut LoopGuard,
-    secret: Option<Secret>,
-) -> Option<Secret> {
-    let secret = secret?;
-    let retry = |s: Secret| {
-        Some(Secret {
-            until: Instant::now() + WIPE_RETRY,
-            hash: s.hash,
-        })
-    };
-    let token = clip.change_token();
-    match clip.get_text() {
-        Ok(Some(t)) if blake3::hash(t.as_bytes()) == secret.hash => {}
-        Ok(_) => return None, // replaced or emptied: nothing to clear
-        Err(_) => return retry(secret),
-    }
-    // Something copied between the check and now must not be erased.
-    if clip.change_token() != token {
-        return retry(secret);
-    }
-    match clip.clear() {
-        Ok(()) => {
-            guard.reset();
-            eprintln!("cleared the received password from the clipboard");
-            None
-        }
-        Err(e) => {
-            eprintln!("could not clear the received password yet: {e:#}");
-            retry(secret)
-        }
-    }
-}
-
-/// Where local copies go, and the live settings (pause, passwords).
-struct Outbox<'a> {
-    tx: &'a mut ClipTx,
-    live: watch::Receiver<Control>,
-    /// [`Control::pauses`] as last handled by the loop.
-    seen_pauses: u64,
-    /// Where [`SyncEvent`]s go, if anyone listens.
-    events: Option<mpsc::UnboundedSender<SyncEvent>>,
-    /// How long a held suspect copy waits for the user.
-    held_ttl: Duration,
-}
-
-/// The latest suspect copy, held back in memory only. Its text is never logged,
-/// reported, or written anywhere.
-struct Held {
-    text: String,
-    until: Instant,
-}
-
-impl Outbox<'_> {
-    fn passwords(&self) -> bool {
-        self.live.borrow().passwords
-    }
-    /// Paused right now (nothing is applied).
-    fn paused(&self) -> bool {
-        self.live.borrow().paused
-    }
-    /// Nothing may be sent: paused now, or paused since the loop last looked
-    /// (it must reseed first, so a copy made while paused stays here).
-    fn hold(&self) -> bool {
-        let live = self.live.borrow();
-        live.paused || live.pauses != self.seen_pauses
-    }
-    fn report(&self, event: SyncEvent) {
-        if let Some(events) = &self.events {
-            let _ = events.send(event);
-        }
-    }
-}
-
-/// A spawned task that is stopped when its handle goes away.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-/// What one look at the local clipboard found.
-enum Seen {
-    /// Nothing usable (empty, non-text, unreadable, or changed while reading).
-    Nothing,
-    /// Text copied in an app on the user's ignore list (beats `Sensitive`).
-    Ignored(String),
-    /// Text marked sensitive by a password manager.
-    Sensitive(String),
-    /// Text with no sensitive marker, and the change token it was read with.
-    Clean(String, Option<u64>),
-}
-
-/// One consistent look at the clipboard. Markers are checked before AND after
-/// reading the text and the change token must match on both sides, so a marker
-/// can never be paired with a different clip's text.
-fn observe<C: Clipboard>(clip: &mut C, guard: &mut LoopGuard) -> Seen {
-    let token_before = clip.change_token();
-    let ignored_before = clip.ignored();
-    let sensitive_before = clip.is_sensitive();
-    let text = match clip.get_text() {
-        Ok(Some(text)) => text,
-        // Empty or non-text: the same text copied later counts as new again.
-        Ok(None) => {
-            guard.reset();
-            return Seen::Nothing;
-        }
-        // Unreadable right now (e.g. locked by another app): try again later.
-        Err(_) => return Seen::Nothing,
-    };
-    let ignored_after = clip.ignored();
-    let sensitive_after = clip.is_sensitive();
-    if token_before != clip.change_token() {
-        return Seen::Nothing; // changed while reading: look again later
-    }
-    // The same text copied again counts as a new copy.
-    guard.sync_token(&text, token_before);
-    // An ignored app comes first: nothing from it is ever sent, marked or not.
-    if ignored_before || ignored_after {
-        return Seen::Ignored(text);
-    }
-    // A text sent or held back as a password stays one, even if a rewrite of
-    // the clipboard dropped its marker (or, on macOS, another app was in front).
-    if sensitive_before || sensitive_after || guard.was_secret(&text) {
-        Seen::Sensitive(text)
-    } else {
-        Seen::Clean(text, token_before)
-    }
-}
-
-/// Sends `text` and records it as seen (unless it is too large).
-async fn send_now(
-    text: &str,
-    sensitive: bool,
-    guard: &mut LoopGuard,
-    out: &mut Outbox<'_>,
-) -> anyhow::Result<()> {
-    if out.hold() {
-        return Ok(()); // paused meanwhile: not sent, and not marked seen either
-    }
-    if text.len() > MAX_CLIP {
-        guard.local_change(text);
-        eprintln!("skipped a clip larger than 1 MiB");
-        return Ok(());
-    }
-    if sensitive {
-        guard.handled_secret(text);
-    } else {
-        guard.sent(text);
-    }
-    out.tx.send_clip(text, sensitive).await
-}
-
-/// A new copy marked sensitive: sent as a password only if passwords are on and
-/// the peer accepts them; otherwise recorded as handled (a re-copy tries again).
-/// While the peer has not answered yet (first moments of a session) it is left
-/// unrecorded, so it goes out on a later tick once the answer is there.
-async fn sensitive_copy(
-    text: &str,
-    app: Option<String>,
-    guard: &mut LoopGuard,
-    out: &mut Outbox<'_>,
-) -> anyhow::Result<()> {
-    if !guard.is_new(text) || out.hold() {
-        return Ok(());
-    }
-    if out.passwords() && out.tx.peer_accepts_passwords() {
-        eprintln!("sending a password (cleared on the other device after 30 s)");
-        out.report(SyncEvent::LocalCopy { app });
-        send_now(text, true, guard, out).await
-    } else if out.passwords() && !out.tx.peer_answered() {
-        Ok(()) // look again on the next tick
-    } else if out.passwords() {
-        // Held back: copying it again (e.g. once the peer turned passwords on)
-        // tries again.
-        guard.handled_secret(text);
-        eprintln!(
-            "did not send a password - the other device does not accept passwords \
-             (start its sync with  --with-passwords )"
-        );
-        out.report(SyncEvent::LocalCopy { app });
-        out.report(SyncEvent::PasswordHeldBack);
-        Ok(())
-    } else {
-        guard.handled_secret(text);
-        eprintln!("skipped sensitive clip");
-        out.report(SyncEvent::LocalCopy { app });
-        Ok(())
-    }
-}
-
-/// A copy from an ignored app: recorded as seen so it is never sent later, and
-/// reported once. Nothing else happens, and nothing is shown to the user.
-fn ignored_copy(text: &str, app: Option<String>, guard: &mut LoopGuard, out: &Outbox<'_>) {
-    if out.hold() {
-        return; // paused: the loop reseeds on resume
-    }
-    if guard.is_new(text) {
-        // Recorded like a sent copy: the same text copied again (token moved),
-        // in this app or in a permitted one, counts as a new copy.
-        guard.sent(text);
-        out.report(SyncEvent::CopyIgnored { app });
-    }
-}
-
-/// A new copy confirmed clean (no marker, not from an ignored app). If it still
-/// looks like a password (see [`Clipboard::suspect`]) it is not sent as normal
-/// text: with passwords on here and accepted by the peer it goes as a password;
-/// otherwise it is held back in memory for [`SyncOptions::held_ttl`], and the
-/// user may send it as normal text. Everything else is sent.
-async fn clean_copy<C: Clipboard>(
-    clip: &mut C,
-    text: &str,
-    guard: &mut LoopGuard,
-    held: &mut Option<Held>,
-    out: &mut Outbox<'_>,
-) -> anyhow::Result<()> {
-    if out.hold() {
-        return Ok(()); // paused meanwhile: not sent, and not marked seen either
-    }
-    let app = clip.source_app();
-    // An oversized clip is skipped by `send_now`, never held.
-    // The text held right now stays a suspect even if a rewrite of the clipboard
-    // (a clipboard manager) changed what the source app looks like.
-    let held_now = held
-        .as_ref()
-        .is_some_and(|h| h.text == text && h.until > Instant::now());
-    if text.len() > MAX_CLIP || !(held_now || clip.suspect(text)) {
-        out.report(SyncEvent::LocalCopy { app });
-        return send_now(text, false, guard, out).await;
-    }
-    if out.passwords() && out.tx.peer_accepts_passwords() {
-        eprintln!("sending a password (cleared on the other device after 30 s)");
-        out.report(SyncEvent::LocalCopy { app });
-        return send_now(text, true, guard, out).await;
-    }
-    if out.passwords() && !out.tx.peer_answered() {
-        return Ok(()); // look again on the next tick
-    }
-    // Recorded as sent, so it is not looked at again; a re-copy (token moved)
-    // counts as new and is held again. Not marked as a password: the user may
-    // send it as normal text.
-    guard.sent(text);
-    *held = Some(Held {
-        text: text.to_owned(),
-        until: Instant::now() + out.held_ttl,
-    });
-    eprintln!("held back a copy that looks like a password");
-    out.report(SyncEvent::LocalCopy { app: app.clone() });
-    out.report(SyncEvent::SuspectHeld { app });
-    Ok(())
-}
-
-/// The user asked to send the held suspect copy as normal text. Sends the HELD
-/// text, never what is on the clipboard now, and only while it has not run out.
-/// The loop guard is left alone: what is on the clipboard now keeps its state.
-async fn send_held_copy(held: &mut Option<Held>, out: &mut Outbox<'_>) -> anyhow::Result<()> {
-    let Some(item) = held.take_if(|h| h.until > Instant::now()) else {
-        // Nothing held, or it ran out: the timer reports that.
-        return Ok(());
-    };
-    if out.hold() {
-        *held = Some(item); // paused: kept, the user may ask again after resuming
-        return Ok(());
-    }
-    out.report(SyncEvent::HeldCleared);
-    out.tx.send_clip(&item.text, false).await
-}
-
-/// The held suspect text was just handled as a password (a marker or a password
-/// app said so): it may no longer be sent as normal text.
-fn drop_held_if_same(held: &mut Option<Held>, text: &str, out: &Outbox<'_>) {
-    if held.take_if(|h| h.text == text).is_some() {
-        out.report(SyncEvent::HeldCleared);
-    }
-}
-
-/// Reads the local clipboard and sends a new copy once it is confirmed clean.
 ///
-/// Some apps write the text first and add the "sensitive" marker a moment later,
-/// so a new clip is only sent after a second clean look: on the next tick, or —
-/// when `flush` is set because a peer clip is about to overwrite it — after a
-/// short pause.
-async fn send_local_change<C: Clipboard>(
-    clip: &mut C,
-    guard: &mut LoopGuard,
-    pending: &mut Option<(String, Option<u64>)>,
-    held: &mut Option<Held>,
-    out: &mut Outbox<'_>,
-    flush: bool,
+/// A hub (see [`run_hub`]) with exactly this one link, sending everything
+/// automatically; returns when the link ends.
+pub async fn run_sync_events<C: Clipboard>(
+    clip: C,
+    tx: ClipTx,
+    rx: ClipRx,
+    opts: SyncOptions,
+    ctl: watch::Receiver<Control>,
+    events: Option<mpsc::UnboundedSender<SyncEvent>>,
 ) -> anyhow::Result<()> {
-    match observe(clip, guard) {
-        Seen::Nothing => Ok(()),
-        Seen::Ignored(text) => {
-            *pending = None;
-            ignored_copy(&text, clip.source_app(), guard, out);
-            Ok(())
-        }
-        Seen::Sensitive(text) => {
-            *pending = None;
-            drop_held_if_same(held, &text, out);
-            sensitive_copy(&text, clip.source_app(), guard, out).await
-        }
-        Seen::Clean(text, _) if !guard.is_new(&text) => {
-            *pending = None;
-            Ok(())
-        }
-        // The same copy (text AND token) seen clean twice: send it. A newer copy
-        // of the same text starts the check over (its marker may still come).
-        Seen::Clean(text, token)
-            if pending
-                .as_ref()
-                .is_some_and(|(t, k)| *t == text && *k == token) =>
-        {
-            *pending = None;
-            clean_copy(clip, &text, guard, held, out).await
-        }
-        Seen::Clean(text, token) if flush => {
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            *pending = None;
-            match observe(clip, guard) {
-                Seen::Clean(again, again_token) if again == text && again_token == token => {
-                    clean_copy(clip, &text, guard, held, out).await
+    let peer = tx.peer_id();
+    let (cmds, links) = mpsc::channel(1);
+    cmds.try_send(LinkCmd::Up {
+        peer,
+        tx,
+        rx,
+        policy: LinkPolicy {
+            auto: true,
+            passwords: true,
+        },
+    })
+    .map_err(|_| anyhow::anyhow!("could not start syncing"))?;
+    let (hub_events, mut from_hub) = mpsc::unbounded_channel();
+    // Runs in place (not spawned): the clipboard may be borrowed, and dropping
+    // this future drops the hub, whose links then close their connections.
+    let hub = run_hub(clip, opts, ctl, links, Some(hub_events));
+    let driver = async move {
+        let mut cmds = Some(cmds);
+        let mut ended = None;
+        // Ends once the hub has returned (its event sender is gone), so every
+        // event it reported is passed on.
+        while let Some(event) = from_hub.recv().await {
+            match event {
+                HubEvent::Local(e) | HubEvent::Sync(_, e) => {
+                    if let Some(events) = &events {
+                        let _ = events.send(e);
+                    }
                 }
-                Seen::Sensitive(again) => {
-                    drop_held_if_same(held, &again, out);
-                    sensitive_copy(&again, clip.source_app(), guard, out).await
+                HubEvent::LinkEnded { error, .. } => {
+                    ended = Some(error);
+                    cmds = None; // the only link is gone: stop the hub
                 }
-                // Became an ignored app's copy during the pause: recorded and
-                // reported, so the peer clip does not overwrite it unseen.
-                Seen::Ignored(again) => {
-                    ignored_copy(&again, clip.source_app(), guard, out);
-                    Ok(())
-                }
-                _ => Ok(()),
             }
         }
-        Seen::Clean(text, token) => {
-            *pending = Some((text, token)); // confirm on the next tick
-            Ok(())
-        }
+        drop(cmds);
+        ended.flatten()
+    };
+    let (result, error) = tokio::join!(hub, driver);
+    result?;
+    match error {
+        Some(e) => Err(anyhow::anyhow!(e)),
+        None => Ok(()),
     }
 }
