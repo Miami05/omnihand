@@ -62,7 +62,7 @@ function render(s) {
     lastSeq = s.seq;
   }
   $("headline").textContent = s.headline;
-  $("dot").classList.toggle("on", !!s.connected);
+  $("dot").classList.toggle("on", s.connected_count > 0);
 
   // Save errors, "pair again", a held-back password: shown until over.
   const notices = $("notices");
