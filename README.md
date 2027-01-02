@@ -8,8 +8,8 @@ that could read what you copy.
 
 *Formerly **clipmesh**. Renamed in v0.1.1, because several other projects already use that name.*
 
-**Status: v0.2 alpha** (several devices at once is built for v0.3, not released yet). Text syncs
-between paired computers (Windows ↔ macOS). This is Phase 2 of a [16-phase roadmap](docs/superpowers/specs/2026-12-01-omnihand-design.md) toward full
+**Status: v0.3 alpha.** Text syncs between all your paired computers at once
+(Windows ↔ macOS). This is Phase 2 of a [16-phase roadmap](docs/superpowers/specs/2026-12-01-omnihand-design.md) toward full
 continuity across Windows, macOS, iPhone and Android: files, then screens.
 
 ## Install
@@ -18,8 +18,8 @@ Download the installer from the [latest release](https://github.com/Miami05/omni
 
 | System | File |
 |---|---|
-| Windows 10/11 (64-bit) | `omnihand_0.2.0_x64-setup.exe` (installs for your user, no admin needed) |
-| macOS 11 or later (Apple silicon and Intel) | `omnihand_0.2.0_universal.dmg` |
+| Windows 10/11 (64-bit) | `omnihand_0.3.0_x64-setup.exe` (installs for your user, no admin needed) |
+| macOS 11 or later (Apple silicon and Intel) | `omnihand_0.3.0_universal.dmg` |
 
 The builds are **not signed** yet, so both systems warn once:
 
@@ -29,8 +29,8 @@ The builds are **not signed** yet, so both systems warn once:
   *"omnihand" was blocked…*, and click **Open Anyway**.
 
 You can check the download against `SHA256SUMS.txt` in the release:
-`certutil -hashfile omnihand_0.2.0_x64-setup.exe SHA256` (Windows) or
-`shasum -a 256 omnihand_0.2.0_universal.dmg` (macOS).
+`certutil -hashfile omnihand_0.3.0_x64-setup.exe SHA256` (Windows) or
+`shasum -a 256 omnihand_0.3.0_universal.dmg` (macOS).
 
 ## Use
 
@@ -52,8 +52,7 @@ The menu shows each paired device (connected, nearby or not nearby), and has:
 
 ## Several devices
 
-The next version (v0.3, not released yet) keeps **all** your paired devices in sync at the same
-time. There is no limit on the number of devices. It was tested with 10: all connected in about
+omnihand keeps **all** your paired devices in sync at the same time (new in v0.3). There is no limit on the number of devices. It was tested with 10: all connected in about
 2.3 seconds, and one copy reached the other 9 in about 115 ms.
 
 - **My device or someone else's.** While pairing, each side is asked `Is <name> your device or
@@ -117,12 +116,11 @@ held copy lives in memory only, for 2 minutes, and omnihand never shows it.
 
 - Passwords you chose yourself and copy from a browser extension are **not** recognised as
   passwords (see [above](#what-omnihand-treats-as-a-password)): use Pause 60 s first.
-- Until v0.3, one other computer at a time (v0.3 syncs several devices, see [above](#several-devices)).
 - Text only: no images or files yet.
 - iPhone only through a Mac (Apple's Universal Clipboard). No iPhone, Android or Linux app yet.
 - Each computer announces itself on its local network (device key only, no name), also on public
   Wi-Fi. A setting to turn this off is planned.
-- More in the [release notes](docs/release-notes/v0.2.0.md) (draft for the next version: [v0.3.0](docs/release-notes/v0.3.0.md)).
+- More in the [release notes](docs/release-notes/v0.3.0.md).
 
 ## How it works
 
